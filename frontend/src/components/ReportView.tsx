@@ -1,11 +1,13 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
-    ShieldCheck, GitBranch, ExternalLink, Check, X, Sparkles,
+    ShieldCheck, GitBranch, X, Sparkles,
     LockKeyhole, Search, Filter, AlertCircle, FileCode2
 } from "lucide-react";
+import FixProposal, { type Proposal } from "./FixProposal";
+import { PackagePanel, PushResult, ScanCoverage, type ExecutionSummary, type PackageFile, type Push } from "./ReportPanels";
 
 type Finding = {
     id: string;
@@ -29,51 +31,42 @@ type Scan = {
     commit_sha?: string;
     scan_status: string;
     created_at: string;
+    not_fixable?: Record<string, string>;
+    packages?: PackageFile[];
     report: {
         finding_count?: number;
         counts?: Record<string, number>;
         findings: Finding[];
-        execution_summary?: { status?: string };
+        execution_summary?: ExecutionSummary;
         coverage?: Array<{ id: string; status: string }>;
     };
 };
 
-type Proposal = {
-    fix_id: string;
-    finding_id: string;
-    path: string;
-    patch: string;
-    status: string;
-    decision: string;
-    validation_message: string;
-};
-
-type ApplyResult = {
-    message: string;
-    branch_name?: string;
-    commit_sha?: string;
-    compare_url?: string;
-    verification?: { status?: string; message?: string };
-};
+type SessionState = { session_id: string; pending: number; proposals: Proposal[]; pushes: Push[] };
 
 const API = (process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8000").replace(/\/$/, "");
 const severityOrder = ["critical", "high", "medium", "low", "info"];
-const fixableCategories = new Set([
-    "sast", "ai-code-security", "llm-application-security", "secure-coding",
-]);
-
 function normalized(value?: string) {
     return (value || "").trim().toLowerCase().replaceAll("_", "-").replaceAll(" ", "-");
 }
 
-function eligibilityReason(f: Finding) {
-    const reasons: string[] = [];
-    if (!fixableCategories.has(normalized(f.category))) reasons.push("This finding category is not currently supported for automated patching.");
-    if (!f.path) reasons.push("No source file path was provided.");
-    if (!f.line) reasons.push("No source line number was provided.");
-    if (!["critical", "high", "medium"].includes(normalized(f.severity))) reasons.push("Automated remediation currently supports Critical, High and Medium severity only.");
-    return reasons;
+async function api<T>(path: string, viewer: string, method = "GET", body?: unknown): Promise<T> {
+    let response: Response;
+    try {
+        response = await fetch(`${API}/api/v1${path}`, {
+            method, cache: "no-store",
+            headers: { "X-AIShield-Viewer-Token": viewer, ...(body ? { "Content-Type": "application/json" } : {}) },
+            body: body ? JSON.stringify(body) : undefined,
+        });
+    } catch {
+        throw new Error("The dashboard server could not be reached. Try again in a minute.");
+    }
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : `The request failed (${response.status}).`);
+    return data as T;
 }
+
+const covers = (p: Proposal, findingId: string) => p.finding_id === findingId || !!p.finding_ids?.includes(findingId);
 
 function severityCount(findings: Finding[], level: string) {
     return findings.filter((f) => normalized(f.severity) === level).length;
@@ -90,13 +83,13 @@ export default function ReportView({ token }: { token: string }) {
     const [message, setMessage] = useState("");
     const [pat, setPat] = useState("");
     const [branch, setBranch] = useState("");
-    const [result, setResult] = useState<ApplyResult | null>(null);
+    const [pushes, setPushes] = useState<Push[]>([]);
     const [severity, setSeverity] = useState("all");
     const [category, setCategory] = useState("all");
     const [scanner, setScanner] = useState("all");
     const [search, setSearch] = useState("");
     const [activeFinding, setActiveFinding] = useState<Finding | null>(null);
-    const [selectedFindingIds, setSelectedFindingIds] = useState<string[]>([]);
+    const [pending, setPending] = useState(0);
 
     useEffect(() => {
         let active = true;
@@ -118,8 +111,56 @@ export default function ReportView({ token }: { token: string }) {
         return () => { active = false; };
     }, [token]);
 
-    const findings = scan?.report.findings || [];
-    const eligible = useMemo(() => findings.filter((f) => eligibilityReason(f).length === 0), [findings]);
+    const findings = useMemo(() => scan?.report.findings || [], [scan]);
+    const reasonFor = (f: Finding) => scan?.not_fixable?.[f.id] || "";
+    const eligible = useMemo(() => findings.filter((f) => !scan?.not_fixable?.[f.id]), [findings, scan]);
+    const storageKey = scan ? `aishield-session-${scan.scan_id}` : "";
+
+    const show = useCallback((state: SessionState) => {
+        setProposals(state.proposals);
+        setPending(state.pending);
+        setPushes(state.pushes);
+    }, []);
+
+    // Bring back the proposals of an earlier visit in this browser.
+    useEffect(() => {
+        const saved = storageKey && window.localStorage.getItem(storageKey);
+        if (!saved) return;
+        api<SessionState>(`/remediation/sessions/${saved}`, token)
+            .then((state) => { setSessionId(saved); setConsent(true); show(state); })
+            .catch(() => window.localStorage.removeItem(storageKey));
+    }, [storageKey, token, show]);
+
+    // Follow the background work until every fix has a result.
+    useEffect(() => {
+        if (!sessionId || !pending) return;
+        let active = true, timer: number;
+        const poll = async () => {
+            try {
+                const state = await api<SessionState>(`/remediation/sessions/${sessionId}`, token);
+                if (!active) return;
+                show(state);
+                if (!state.pending) { setMessage("All fixes are ready. Review each change before accepting it."); return; }
+            } catch { /* a short interruption; the next poll tries again */ }
+            if (active) timer = window.setTimeout(poll, 2500);
+        };
+        timer = window.setTimeout(poll, 2000);
+        return () => { active = false; window.clearTimeout(timer); };
+    }, [sessionId, pending, token, show]);
+
+    // A new scan of the pushed branch arrives from the pipeline some minutes later.
+    const awaitingScan = pushes.some((p) => !p.recheck);
+    useEffect(() => {
+        if (!sessionId || pending || !awaitingScan) return;
+        const started = Date.now();
+        const timer = window.setInterval(async () => {
+            if (Date.now() - started > 60 * 60 * 1000) { window.clearInterval(timer); return; }
+            if (document.hidden) return;
+            try { setPushes((await api<SessionState>(`/remediation/sessions/${sessionId}`, token)).pushes); } catch { /* the next check tries again */ }
+        }, 20_000);
+        return () => window.clearInterval(timer);
+    }, [sessionId, pending, awaitingScan, token]);
+
     const categories = useMemo(() => [...new Set(findings.map((f) => f.category || "Uncategorised"))].sort(), [findings]);
     const scanners = useMemo(() => [...new Set(findings.map((f) => f.scanner || "Unknown scanner"))].sort(), [findings]);
     const filteredFindings = useMemo(() => findings.filter((f) => {
@@ -130,102 +171,76 @@ export default function ReportView({ token }: { token: string }) {
         return matchesSeverity && matchesCategory && matchesScanner && haystack.includes(search.toLowerCase());
     }), [findings, severity, category, scanner, search]);
 
-    async function startRemediation(findingIds: string[]) {
-        if (!consent || !scan || !findingIds.length || sessionId) return;
+    async function run(action: () => Promise<void>, fallback: string) {
         setBusy(true);
-        setMessage("Recording consent…");
-        setSelectedFindingIds(findingIds);
-        try {
-            const r = await fetch(`${API}/api/v1/public/scans/${encodeURIComponent(token)}/remediation/sessions`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ consent: true, finding_ids: findingIds }),
-            });
-            const d = await r.json();
-            if (!r.ok) throw new Error(d.detail || "Could not start remediation");
-            setSessionId(d.session_id);
-            setMessage("Retrieving source context and generating patch proposals with Gemini…");
-            const g = await fetch(`${API}/api/v1/remediation/sessions/${d.session_id}/generate`, {
-                method: "POST",
-                headers: { "X-AIShield-Viewer-Token": token },
-            });
-            const gd = await g.json();
-            if (!g.ok) throw new Error(gd.detail || "Patch generation failed");
-            setProposals(gd.proposals || []);
-            setMessage(`Generated ${gd.proposals?.length || 0} proposal(s). Review each diff before accepting.`);
-            const firstProposal = (gd.proposals || []).find((p: Proposal) => findingIds.includes(p.finding_id));
-            const target = findings.find((f) => f.id === firstProposal?.finding_id) || findings.find((f) => findingIds.includes(f.id));
-            if (target) setActiveFinding(target);
-        } catch (e) {
-            setMessage(e instanceof Error ? e.message : "Remediation failed");
-        } finally {
-            setBusy(false);
-        }
+        try { await action(); } catch (e) { setMessage(e instanceof Error ? e.message : fallback); } finally { setBusy(false); }
     }
 
-    function decide(id: string, decision: string) {
-        setProposals((current) => current.map((p) => p.fix_id === id ? { ...p, decision } : p));
-    }
-
-    async function saveDecisions() {
-        if (!sessionId) return;
-        setBusy(true);
-        try {
-            const decisions = Object.fromEntries(proposals.filter((p) => p.status === "proposed" && ["accepted", "rejected"].includes(p.decision)).map((p) => [p.fix_id, p.decision]));
-            const r = await fetch(`${API}/api/v1/remediation/sessions/${sessionId}/decisions`, {
-                method: "PATCH",
-                headers: { "Content-Type": "application/json", "X-AIShield-Viewer-Token": token },
-                body: JSON.stringify({ decisions }),
-            });
-            const d = await r.json();
-            if (!r.ok) throw new Error(d.detail || "Could not save decisions");
-            setMessage("Your fix decisions have been saved.");
-        } catch (e) {
-            setMessage(e instanceof Error ? e.message : "Could not save decisions");
-        } finally {
-            setBusy(false);
-        }
-    }
-
-    async function applyFixes() {
-        if (!pat || !branch || !sessionId) return;
-        setBusy(true);
-        setMessage("Saving decisions, validating the accepted patch set and pushing one branch…");
-        try {
-            const decisions = Object.fromEntries(proposals.filter((p) => p.status === "proposed" && ["accepted", "rejected"].includes(p.decision)).map((p) => [p.fix_id, p.decision]));
-            const saved = await fetch(`${API}/api/v1/remediation/sessions/${sessionId}/decisions`, {
-                method: "PATCH",
-                headers: { "Content-Type": "application/json", "X-AIShield-Viewer-Token": token },
-                body: JSON.stringify({ decisions }),
-            });
-            const sd = await saved.json();
-            if (!saved.ok) throw new Error(sd.detail || "Could not save fix decisions");
-            const r = await fetch(`${API}/api/v1/remediation/sessions/${sessionId}/apply`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json", "X-AIShield-Viewer-Token": token },
-                body: JSON.stringify({ git_token: pat, branch_name: branch }),
-            });
-            const d = await r.json();
-            if (!r.ok) {
-                throw new Error(
-                    d.detail || d.message || `Apply failed (${r.status})`
-                );
+    function startRemediation(findingIds: string[]) {
+        if (!consent || !scan || !findingIds.length) return;
+        return run(async () => {
+            let id = sessionId;
+            if (!id) {
+                const made = await api<{ session_id: string }>(`/public/scans/${encodeURIComponent(token)}/remediation/sessions`, token, "POST", { consent: true, finding_ids: findingIds });
+                id = made.session_id;
+                setSessionId(id);
+                window.localStorage.setItem(storageKey, id);
             }
-            setResult(d);
-            setPat("");
-            setMessage(d.message);
-        } catch (e) {
-            setMessage(e instanceof Error ? e.message : "Apply failed");
-        } finally {
-            setBusy(false);
-        }
+            const state = await api<SessionState & { queued: number }>(`/remediation/sessions/${id}/generate`, token, "POST", { finding_ids: findingIds, git_token: pat || null });
+            show(state);
+            setMessage(state.queued ? `Preparing ${state.queued} ${state.queued === 1 ? "fix" : "fixes"}. You can keep reading the report.` : "These findings already have a proposal.");
+        }, "The fixes could not be generated.");
     }
+
+    // Decisions are saved at once, so a reload never loses them.
+    function decide(decisions: Record<string, Proposal["decision"]>) {
+        return run(async () => {
+            await api(`/remediation/sessions/${sessionId}/decisions`, token, "PATCH", { decisions });
+            setProposals((current) => current.map((p) => decisions[p.fix_id] ? { ...p, decision: decisions[p.fix_id] } : p));
+            setMessage("");
+        }, "The decision could not be saved.");
+    }
+
+    function acceptAll() {
+        const decisions: Record<string, Proposal["decision"]> = {};
+        let left = 0;
+        for (const p of proposals.filter((x) => x.status === "proposed" && x.decision !== "rejected")) {
+            const clash = p.conflicts_with?.some((id) => decisions[id] === "accepted" || proposals.some((x) => x.fix_id === id && x.decision === "accepted" && x.status === "proposed"));
+            if (clash && p.decision !== "accepted") left += 1; else decisions[p.fix_id] = "accepted";
+        }
+        return decide(decisions).then(() => { if (left) setMessage(`${left} ${left === 1 ? "fix was" : "fixes were"} not accepted because ${left === 1 ? "it changes" : "they change"} the same code as another fix.`); });
+    }
+
+    function rejectAll() {
+        return decide(Object.fromEntries(proposals.filter((p) => p.status === "proposed").map((p) => [p.fix_id, "rejected" as const])));
+    }
+
+    function applyFixes() {
+        if (!pat || !branch.trim() || !sessionId) return;
+        setMessage("Checking the accepted fixes together and pushing one branch…");
+        return run(async () => {
+            const done = await api<{ message: string }>(`/remediation/sessions/${sessionId}/apply`, token, "POST", { git_token: pat, branch_name: branch.trim(), fix_ids: accepted.map((p) => p.fix_id) });
+            setPat("");
+            setMessage(done.message);
+            show(await api<SessionState>(`/remediation/sessions/${sessionId}`, token));
+        }, "The fixes could not be pushed.");
+    }
+
+    const accepted = proposals.filter((p) => p.status === "proposed" && p.decision === "accepted");
+    const acceptedCount = accepted.length;
+    const titleOf = (p: Proposal) => p.title || p.path;
+    const packageState = (ids: string[]) => {
+        const p = proposals.find((x) => ids.some((id) => covers(x, id)));
+        return p ? { queued: "Waiting", working: "Preparing…", proposed: "Review above", manual: "Needs a manual update", failed: "Failed, see above", pushed: "Pushed" }[p.status] : "";
+    };
+    const conflictsOf = (p: Proposal) => (p.conflicts_with || []).map((id) => proposals.find((x) => x.fix_id === id)).filter((x): x is Proposal => x?.status === "proposed").map((x) => `line ${x.line}`);
+    const card = (p: Proposal) => <FixProposal proposal={p} title={titleOf(p)} conflicts={conflictsOf(p)} busy={busy} onDecide={(d) => decide({ [p.fix_id]: d })} onRetry={() => startRemediation([p.finding_id])} />;
 
     if (loading) return <main className="loading-shell"><div className="spinner" />Loading your AIShield report…</main>;
     if (error || !scan) return <main className="error-shell"><ShieldCheck size={34} /><h1>Report unavailable</h1><p>{error || "No report found."}</p><Link href="/">Back to AIShield</Link></main>;
 
-    const activeProposal = activeFinding ? proposals.find((p) => p.finding_id === activeFinding.id) : undefined;
-    const acceptedCount = proposals.filter((p) => p.status === "proposed" && p.decision === "accepted").length;
+    const activeProposal = activeFinding ? proposals.find((p) => covers(p, activeFinding.id)) : undefined;
+    const waiting = eligible.filter((f) => !proposals.some((p) => covers(p, f.id)));
 
     return (
         <main className="report-shell">
@@ -240,13 +255,15 @@ export default function ReportView({ token }: { token: string }) {
                     <h1>{scan.repository_url.split("/").slice(-2).join(" / ")}</h1>
                     <p className="muted">Branch <strong>{scan.branch}</strong> · Commit <code>{(scan.commit_sha || "unknown").slice(0, 12)}</code> · {new Date(scan.created_at).toLocaleString()}</p>
                 </div>
-                <div className="status-pill"><span />{scan.scan_status.toUpperCase()}</div>
+                <div className={`status-pill ${scan.scan_status.toLowerCase() === "completed" ? "" : "status-incomplete"}`}><span />{scan.scan_status.toUpperCase()}</div>
             </section>
 
             <section className="summary-grid">
-                <div className="summary-main"><span className="metric-label">TOTAL FINDINGS</span><strong>{scan.report.finding_count ?? findings.length}</strong><span className="muted">Across all completed scanner stages</span></div>
+                <div className="summary-main"><span className="metric-label">TOTAL FINDINGS</span><strong>{scan.report.finding_count ?? findings.length}</strong><span className="muted">From the checks that finished</span></div>
                 {severityOrder.map((s) => <div className={`severity-card sev-${s}`} key={s}><span>{s}</span><strong>{severityCount(findings, s)}</strong></div>)}
             </section>
+
+            <ScanCoverage status={scan.scan_status} summary={scan.report.execution_summary} />
 
             {/* Keep consent and remediation controls above the findings list. */}
             <section className="remediation-panel remediation-panel-top" id="ai-remediation">
@@ -255,57 +272,50 @@ export default function ReportView({ token }: { token: string }) {
                     <div>
                         <span className="eyebrow">OPTIONAL · HUMAN REVIEW REQUIRED</span>
                         <h2>AI-assisted remediation</h2>
-                        <p className="muted">Generate scoped patch proposals for supported code findings. Source snippets are sent to Gemini only after consent. Nothing is pushed until you review and accept fixes and provide a repository write token.</p>
+                        <p className="muted">Gemini proposes a small change for each code finding that can be fixed in one file. Versions in requirements files are updated without AI. Nothing is sent without your consent, and nothing is pushed until you accept a change and enter an access token.</p>
                     </div>
                 </div>
                 <div className="remediation-controls">
                     <div className="consent-row">
                         <input id="consent" type="checkbox" checked={consent} onChange={(e) => setConsent(e.target.checked)} disabled={!!sessionId} />
-                        <label htmlFor="consent">I consent to AIShield retrieving the relevant source files from this public repository and sending redacted snippets of selected findings to Gemini for patch generation. I understand proposals require human review.</label>
+                        <label htmlFor="consent">I consent to AIShield retrieving the relevant source files from this repository and sending source excerpts, with detected secrets hidden, to Gemini, which writes the fixes. I understand proposals require human review.</label>
                     </div>
                     <div className="remediation-actions">
-                        <button className="button button-primary" disabled={!consent || busy || !eligible.length || !!sessionId} onClick={() => startRemediation(eligible.map((f) => f.id))}>
-                            <Sparkles size={16} />{busy ? "Working…" : sessionId ? "Remediation session active" : `Generate fixes for all eligible (${eligible.length})`}
+                        <button className="button button-primary" disabled={!consent || busy || !waiting.length} onClick={() => startRemediation(waiting.map((f) => f.id))}>
+                            <Sparkles size={16} />{busy ? "Working…" : pending ? `Writing fixes… ${pending} left` : proposals.length ? `Generate the remaining fixes (${waiting.length})` : `Generate all fixes (${waiting.length})`}
                         </button>
-                        <span className="muted small">{eligible.length} of {findings.length} findings currently eligible</span>
+                        <span className="muted small">{eligible.length} of {findings.length} findings can be fixed automatically</span>
                     </div>
                 </div>
+                <label className="token-field">GitHub or GitLab access token<input type="password" value={pat} onChange={(e) => setPat(e.target.value)} placeholder="Private repository: enter it before generating fixes" autoComplete="off" /></label>
+                <p className="muted tiny"><LockKeyhole size={12} />Public repositories need it only for the push. It is sent over HTTPS, used for this report, and never stored.</p>
                 {!eligible.length && <p className="muted small">No findings currently meet the supported remediation rules. Each finding below explains why it is or is not eligible.</p>}
                 {message && <p className="inline-message" role="status">{message}</p>}
                 {proposals.length > 0 && (
                     <div className="proposal-management">
                         <div className="proposal-toolbar">
-                            <button className="button button-secondary" disabled={busy || !proposals.some((p) => p.status === "proposed")} onClick={() => setProposals((current) => current.map((p) => p.status === "proposed" ? { ...p, decision: "accepted" } : p))}>Accept All</button>
-                            <button className="button button-secondary" disabled={busy || !proposals.some((p) => p.status === "proposed")} onClick={() => setProposals((current) => current.map((p) => p.status === "proposed" ? { ...p, decision: "rejected" } : p))}>Reject All</button>
-                            <button className="button button-secondary" onClick={saveDecisions} disabled={busy}>Save decisions</button>
+                            <button className="button button-secondary" disabled={busy || !proposals.some((p) => p.status === "proposed")} onClick={acceptAll}>Accept all</button>
+                            <button className="button button-secondary" disabled={busy || !proposals.some((p) => p.status === "proposed")} onClick={rejectAll}>Reject all</button>
                             <span className="muted small">{acceptedCount} accepted · {proposals.length} proposal(s)</span>
                         </div>
                         <div className="proposal-list">
                             {proposals.map((p) => (
-                                <article className="proposal-card" key={p.fix_id || p.finding_id}>
-                                    <div className="proposal-head">
-                                        <div><strong>{p.path}</strong><div className="muted small">Finding {p.finding_id.slice(0, 12)} · {p.status}</div></div>
-                                        {p.status === "proposed" && <div className="decision-actions">
-                                            <button className={p.decision === "accepted" ? "decision selected" : "decision"} onClick={() => decide(p.fix_id, "accepted")}><Check size={14} />Accept</button>
-                                            <button className={p.decision === "rejected" ? "decision rejected" : "decision"} onClick={() => decide(p.fix_id, "rejected")}><X size={14} />Reject</button>
-                                        </div>}
-                                    </div>
-                                    {p.patch ? <pre className="diff-block">{p.patch}</pre> : <p className="muted">{p.validation_message || "No patch was returned for this finding."}</p>}
-                                </article>
+                                <article className="proposal-card" key={p.fix_id}>{card(p)}</article>
                             ))}
                         </div>
                         <div className="apply-box">
                             <h3><GitBranch size={17} />Apply accepted fixes</h3>
-                            <p className="muted">AIShield validates the accepted patch set in an isolated clone, then creates one branch and one commit. A validation error prevents any push.</p>
+                            <p className="muted">All accepted fixes are checked together and pushed as one commit on a new branch. If a check fails, nothing is pushed.</p>
                             <label>New branch name<input value={branch} onChange={(e) => setBranch(e.target.value)} placeholder="aishield/fix-…" /></label>
-                            <label>GitHub / GitLab Personal Access Token<input type="password" value={pat} onChange={(e) => setPat(e.target.value)} placeholder="Provided only for this operation" autoComplete="off" /></label>
-                            <button className="button button-primary" disabled={busy || !pat || !branch.trim() || !acceptedCount} onClick={applyFixes}>Apply All Accepted Fixes</button>
-                            <p className="muted tiny"><LockKeyhole size={12} />Your token is sent over HTTPS for the push operation and is not stored in the database.</p>
+                            <button className="button button-primary" disabled={busy || !pat || !branch.trim() || !acceptedCount} onClick={applyFixes}>Push {acceptedCount} accepted {acceptedCount === 1 ? "fix" : "fixes"}</button>
+                            {!pat && acceptedCount > 0 && <p className="muted tiny"><LockKeyhole size={12} />Enter an access token with write permission above to push.</p>}
                         </div>
                     </div>
                 )}
-                {result && <div className="success-panel"><h3><ShieldCheck />Fix branch pushed</h3><p>Branch: <code>{result.branch_name}</code> · Commit: <code>{result.commit_sha?.slice(0, 12)}</code></p>{result.compare_url && <a href={result.compare_url} target="_blank" rel="noreferrer">Review changes / create PR or MR <ExternalLink size={14} /></a>}<p className="muted">Verification: {result.verification?.status} — {result.verification?.message}</p></div>}
+                {[...pushes].reverse().map((push) => <PushResult key={push.push_id} push={push} titleOf={(id) => findings.find((f) => f.id === id)?.title || "Finding"} />)}
             </section>
+
+            <PackagePanel files={scan.packages || []} canFix={consent && !busy} stateOf={packageState} onFix={startRemediation} />
 
             <section className="section-heading findings-heading">
                 <div><span className="eyebrow">ASSESSMENT</span><h2>Security findings</h2></div>
@@ -329,8 +339,8 @@ export default function ReportView({ token }: { token: string }) {
 
             <div className="finding-list">
                 {filteredFindings.map((f, i) => {
-                    const reasons = eligibilityReason(f);
-                    const findingProposal = proposals.find((p) => p.finding_id === f.id);
+                    const reason = reasonFor(f);
+                    const findingProposal = proposals.find((p) => covers(p, f.id));
                     return (
                         <article className="finding-card" key={f.id || i}>
                             <div className="finding-meta">
@@ -344,21 +354,19 @@ export default function ReportView({ token }: { token: string }) {
                             {f.evidence && <div className="finding-detail"><strong>Evidence</strong><pre>{f.evidence}</pre></div>}
                             {f.recommendation && <div className="recommendation"><strong>Recommended action</strong><p>{f.recommendation}</p></div>}
                             <div className="finding-actions">
-                                {reasons.length === 0 && !findingProposal ? (
-                                    <button className="button button-primary finding-fix-button" disabled={!consent || busy || !!sessionId} onClick={() => startRemediation([f.id])}>
-                                        <Sparkles size={14} />AI Fix
-                                    </button>
-                                ) : reasons.length === 0 && findingProposal ? (
+                                {findingProposal ? (
                                     <button className="button button-secondary finding-fix-button" onClick={() => setActiveFinding(f)}>
-                                        <Sparkles size={14} />Review AI proposal
+                                        <Sparkles size={14} />{["queued", "working"].includes(findingProposal.status) ? "Writing a fix…" : findingProposal.status === "proposed" ? "Review fix" : "Show result"}
+                                    </button>
+                                ) : !reason ? (
+                                    <button className="button button-primary finding-fix-button" disabled={!consent || busy} onClick={() => startRemediation([f.id])}>
+                                        <Sparkles size={14} />{f.category === "dependency" ? "Update package" : "AI Fix"}
                                     </button>
                                 ) : (
-                                    <div className="eligibility-note"><AlertCircle size={14} /><span><strong>Automated fix unavailable:</strong> {reasons.join(" ")}</span></div>
+                                    <div className="eligibility-note"><AlertCircle size={14} /><span><strong>No automatic fix:</strong> {reason}</span></div>
                                 )}
-
                             </div>
-                            {reasons.length === 0 && !consent && <p className="muted tiny">Give consent in the AI-assisted remediation section above to enable AI Fix.</p>}
-                            {reasons.length === 0 && sessionId && !findingProposal && <p className="muted tiny">The current remediation session is scoped to its selected findings. Start a new scan/session to generate a separate proposal for this finding.</p>}
+                            {!reason && !consent && <p className="muted tiny">Give consent in the AI-assisted remediation section above to enable AI Fix.</p>}
                         </article>
                     );
                 })}
@@ -370,12 +378,9 @@ export default function ReportView({ token }: { token: string }) {
                 <div className="modal-backdrop" role="presentation" onMouseDown={(e) => { if (e.target === e.currentTarget) setActiveFinding(null); }}>
                     <section className="remediation-modal" role="dialog" aria-modal="true" aria-labelledby="proposal-modal-title">
                         <div className="modal-heading"><div><span className="eyebrow">AI REMEDIATION PROPOSAL</span><h2 id="proposal-modal-title">{activeFinding.title}</h2><p className="muted">{activeFinding.path}{activeFinding.line ? `:${activeFinding.line}` : ""} · {activeFinding.severity}</p></div><button className="modal-close" onClick={() => setActiveFinding(null)} aria-label="Close"><X /></button></div>
-                        <p className="muted">Review the generated unified diff carefully. AI-generated changes may be incorrect or incomplete.</p>
-                        {activeProposal.patch ? <pre className="diff-block modal-diff">{activeProposal.patch}</pre> : <p className="eligibility-note">{activeProposal.validation_message || "No patch was returned."}</p>}
-                        {activeProposal.status === "proposed" && <div className="modal-actions">
-                            <button className={activeProposal.decision === "accepted" ? "button button-primary" : "button button-secondary"} onClick={() => decide(activeProposal.fix_id, "accepted")}><Check size={15} />Accept</button>
-                            <button className={activeProposal.decision === "rejected" ? "button button-primary reject-button" : "button button-secondary"} onClick={() => decide(activeProposal.fix_id, "rejected")}><X size={15} />Reject</button>
-                        </div>}
+                        <p className="muted">Review the change carefully. AI-written code can be wrong or incomplete.</p>
+                        {card(activeProposal)}
+                        {message && <p className="inline-message" role="status">{message}</p>}
                         <button id="proposal-review" className="button button-secondary modal-done" onClick={() => setActiveFinding(null)}>Done reviewing</button>
                     </section>
                 </div>

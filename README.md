@@ -7,10 +7,13 @@ Hosted dashboard and remediation backend for the separate AIShield Scanner. Scan
 - Receives normalized `report.json` from the scanner via a bearer-authenticated API.
 - Stores project/scan data in MongoDB Atlas; each scan has a unique ID and older scan reports are retained. The project record points to the latest uploaded scan.
 - Issues an unguessable dashboard URL (bearer link; share carefully). No user account is required for this POC.
-- Requires explicit consent before retrieving source files at the scanned commit and sending redacted snippets to Gemini.
-- Shows patch proposals with individual accept/reject decisions.
-- Accepts a GitHub/GitLab PAT only at apply time, applies all accepted patches in a temporary clone, aborts on any error, then pushes one branch and one commit.
+- Requires explicit consent before retrieving source files at the scanned commit and sending source excerpts, with detected secrets hidden, to Gemini.
+- Shows each proposed change as a coloured diff with its explanation and risk, and individual accept/reject decisions. See [how a fix is made](backend/README.md#how-a-fix-is-made).
+- Uses a GitHub/GitLab PAT for the push, and to read the affected files of a private repository. Applies all accepted fixes together, aborts on any error, then pushes one new branch with one commit.
 - Does not create PR/MR automatically; it provides a compare link.
+- Updates pinned versions in requirements files without AI. For lockfiles it shows the version to update to and how, because only the package manager can write their checksums.
+- Compares the next scan of the pushed branch with the original report, and shows which findings are gone, still there, new, or could not be checked.
+- Warns when a scan did not finish all its checks.
 - Can trigger a GitLab CI verification scan after push when the scanner-project trigger integration is configured.
 
 ## Local setup
@@ -81,7 +84,7 @@ In the dashboard backend environment, set:
 - `GITLAB_VERIFICATION_TRIGGER_TOKEN` — pipeline trigger token.
 - `GITLAB_VERIFICATION_ENGINE_IMAGE` — published scanner engine image reference, e.g. `registry.gitlab.com/group/aishield-scanner/engine:0.1.0`.
 
-The scanner project's `.gitlab-ci.yml` includes `scan-requested-public-repository`, which is gated by `AISECURITY_TRIGGERED_SCAN=true`. The dashboard triggers it with the repository URL and newly pushed branch. If this integration isn't configured, remediation still pushes the branch, but the API marks verification `not_configured`.
+The scanner project's `.gitlab-ci.yml` includes `scan-requested-public-repository`, which is gated by `AISECURITY_TRIGGERED_SCAN=true`. The dashboard triggers it with the repository URL and newly pushed branch. If this integration isn't configured, remediation still pushes the branch, but the API marks verification `not_configured`. The comparison also works without it when the project's own pipeline runs the AIShield component on the new branch and uploads the report.
 
 ## Token scopes for applying fixes
 

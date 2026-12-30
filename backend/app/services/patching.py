@@ -1,889 +1,176 @@
+"""Commit accepted fixes on a new branch.
 
+Works on Git objects only. The repository is never checked out, so its hooks, filters, symlinks and
+submodules are not used, and each file is exactly the scanned one plus the accepted edits.
+"""
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
+import shutil
 import subprocess
 import tempfile
-import shutil
-
-from pathlib import Path, PurePosixPath
+from pathlib import Path
+from urllib.parse import urlparse
 
 from fastapi import HTTPException
 
+from . import edits as ed
 from .source import safe_relative_path
-
 
 logger = logging.getLogger(__name__)
 
-
-# ---------------------------------------------------------------------
-# PATCH VALIDATION
-# ---------------------------------------------------------------------
-
-def validate_diff(
-    patch: str,
-    expected_path: str,
-) -> tuple[bool, str]:
-    """
-    Validate patch structure and ensure it modifies exactly
-    the expected file.
-
-    Git applicability is checked separately against the scanned commit.
-    """
-
-    try:
-        expected = safe_relative_path(expected_path)
-
-    except HTTPException as exc:
-        return False, str(exc.detail)
-
-    if not isinstance(patch, str):
-        return False, "Patch must be a string."
-
-    if (
-        not patch.strip()
-        or len(patch.encode("utf-8")) > 50_000
-        or "\x00" in patch
-    ):
-        return False, "Patch is empty, too large, or contains NUL bytes."
-
-    # IMPORTANT:
-    # Preserve support for leading whitespace, newlines and BOM.
-    patch = patch.lstrip("\ufeff\r\n\t ")
-
-    if not patch.startswith("diff --git "):
-        return False, "Expected a unified Git diff."
-
-    headers = re.findall(
-        r"^diff --git a/(.+?) b/(.+?)$",
-        patch,
-        re.MULTILINE,
-    )
-
-    if len(headers) != 1 or headers[0] != (expected, expected):
-        return False, (
-            "Patch must modify exactly the finding's single file."
-        )
-
-    file_headers = re.findall(
-        r"^(---|\+\+\+) (.+)$",
-        patch,
-        re.MULTILINE,
-    )
-
-    expected_old = f"a/{expected}"
-    expected_new = f"b/{expected}"
-
-    if file_headers != [
-        ("---", expected_old),
-        ("+++", expected_new),
-    ]:
-        return False, (
-            "Patch file headers must match the exact target path."
-        )
-
-    if re.search(
-        r"^(?:new file mode|deleted file mode|rename from|rename to|copy from|copy to)",
-        patch,
-        re.MULTILINE,
-    ):
-        return False, (
-            "File creation, deletion, rename and copy operations "
-            "are not allowed."
-        )
-
-    return (
-        True,
-        "Patch scope and structure accepted; applicability "
-        "is checked against the scanned commit.",
-    )
+GIT_USERS = {"github.com": "x-access-token", "gitlab.com": "oauth2"}
+GIT_SAFETY = ["-c", "http.followRedirects=false", "-c", "http.sslVerify=true", "-c", "protocol.file.allow=never", "-c", "protocol.ext.allow=never"]
+BOT = {"NAME": "AIShield Bot", "EMAIL": "aishield-bot@users.noreply.github.com"}
 
 
-# ---------------------------------------------------------------------
-# GIT EXECUTION
-# ---------------------------------------------------------------------
-
-def run_git(
-    args: list[str],
-    cwd: Path,
-    env: dict | None = None,
-    input_text: str | None = None,
-    timeout: int = 60,
-) -> subprocess.CompletedProcess:
-    """Run Git without invoking a shell."""
-
-    return subprocess.run(
-        ["git", *args],
-        cwd=cwd,
-        env=env,
-        input=input_text,
-        text=True,
-        capture_output=True,
-        timeout=timeout,
-        check=False,
-    )
+def content_hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _git_error(
-    result: subprocess.CompletedProcess,
-) -> str:
-    """Return Git's diagnostic output without exposing credentials."""
-
-    message = (
-        result.stderr
-        or result.stdout
-        or "Git returned no diagnostic message."
-    ).strip()
-
-    # Redact credentials if they appear in an error message.
-    message = re.sub(
-        r"https://[^/@\s]+:[^/@\s]+@",
-        "https://[REDACTED]@",
-        message,
-    )
-
-    return message[:1500]
+def run_git(args: list[str], cwd: Path, env: dict | None = None, data: bytes | None = None, timeout: int = 60) -> subprocess.CompletedProcess:
+    """Run Git without a shell. Input and output stay bytes, so line endings are never converted."""
+    return subprocess.run(["git", *args], cwd=cwd, env=env, input=data, capture_output=True, timeout=timeout, check=False)
 
 
-# ---------------------------------------------------------------------
-# APPLY AND PUSH
-# ---------------------------------------------------------------------
+def _git_error(result: subprocess.CompletedProcess, token: str = "") -> str:
+    message = (result.stderr or result.stdout or b"Git returned no diagnostic message.").decode("utf-8", "replace").strip()
+    message = re.sub(r"https://[^/@\s]+@", "https://[REDACTED]@", message)
+    return (message.replace(token, "[REDACTED]") if token else message)[:1500]
 
-def apply_and_push(
-    repository_url: str,
-    commit_sha: str,
-    source_branch: str,
-    branch_name: str,
-    patches: list[dict],
-    token: str,
-) -> dict:
-    """
-    Apply accepted patches against the exact scanned commit,
-    create a remediation commit and push a new branch.
 
-    If any patch fails, the operation stops before pushing.
-    """
+def sort_key(proposal: dict) -> tuple:
+    """Fixes are always combined in this order, for the conflict check and for the push."""
+    return (int(proposal.get("line") or 0), str(proposal.get("fix_id")))
 
-    # -------------------------------------------------------------
-    # Validate branch name.
-    # -------------------------------------------------------------
 
-    if (
-        not branch_name
-        or not branch_name.strip()
-        or len(branch_name) > 200
-        or "\x00" in branch_name
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid remediation branch name.",
-        )
+def combined_text(source: str, proposals: list[dict]) -> str:
+    """The real file with all given fixes applied. Raises EditError when they do not fit together."""
+    text = ed.normalize_newlines(source)
+    groups = []
+    for proposal in sorted(proposals, key=sort_key):
+        masked = ed.mask(text, proposal.get("mask_line"))
+        groups.append([{k: masked.restore(e[k]) for k in ("search", "replace")} for e in proposal["edits"]])
+    updated = ed.combine(text, groups)
+    if updated == text:
+        raise ed.EditError("The fixes leave the file unchanged.")
+    path = str(proposals[0]["path"])
+    ed.check_syntax(path, text, updated)
+    return ed.restore_newlines(source, updated)
 
-    branch_check = subprocess.run(
-        [
-            "git",
-            "check-ref-format",
-            "--branch",
-            branch_name,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
 
-    if branch_check.returncode:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid remediation branch name.",
-        )
-
-    # -------------------------------------------------------------
-    # Validate commit SHA.
-    # -------------------------------------------------------------
-
+def _check_inputs(commit_sha: str, source_branch: str, branch_name: str, proposals: list[dict], token: str) -> None:
+    if not proposals:
+        raise HTTPException(400, "No accepted fixes were supplied.")
     if not re.fullmatch(r"[0-9a-fA-F]{7,64}", commit_sha):
-        raise HTTPException(
-            status_code=400,
-            detail="A valid scanned commit SHA is required.",
-        )
+        raise HTTPException(400, "A valid scanned commit SHA is required.")
+    if not token.strip() or re.search(r"\s", token.strip()):
+        raise HTTPException(400, "A valid Git repository access token is required.")
+    name = branch_name.strip()
+    if not name or len(name) > 200 or name.startswith(("-", "refs/")) or subprocess.run(
+            ["git", "check-ref-format", "--branch", name], capture_output=True, check=False).returncode:
+        raise HTTPException(400, "Invalid remediation branch name.")
+    if name == source_branch:
+        raise HTTPException(400, "Choose a new branch name. Fixes are never pushed to the scanned branch.")
+    for proposal in proposals:
+        if not proposal.get("edits") or not proposal.get("source_hash"):
+            raise HTTPException(409, "A fix was generated by an older version of AIShield. Generate it again.")
 
-    if not token or not token.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="A Git repository access token is required.",
-        )
 
-    # -------------------------------------------------------------
-    # Validate repository host.
-    # -------------------------------------------------------------
+def _askpass(folder: Path) -> Path:
+    script = folder / "askpass.sh"
+    script.write_bytes(b'#!/bin/sh\ncase "$1" in *Username*) printf "%s\\n" "$AISHIELD_GIT_USERNAME" ;; *) printf "%s\\n" "$AISHIELD_GIT_TOKEN" ;; esac\n')
+    script.chmod(0o700)
+    return script
 
-    if "github.com" in repository_url.lower():
-        username = "x-access-token"
 
-    elif "gitlab.com" in repository_url.lower():
-        username = "oauth2"
+def apply_and_push(repository_url: str, commit_sha: str, source_branch: str, branch_name: str, proposals: list[dict], token: str) -> dict:
+    """All or nothing: every fix is applied and checked before one commit is pushed to a new branch."""
+    token, branch_name = token.strip(), branch_name.strip()
+    _check_inputs(commit_sha, source_branch, branch_name, proposals, token)
+    username = GIT_USERS.get(urlparse(repository_url).hostname or "")
+    if not username:
+        raise HTTPException(400, "Only GitHub and GitLab repositories are supported.")
+    by_path: dict[str, list[dict]] = {}
+    for proposal in proposals:
+        by_path.setdefault(safe_relative_path(proposal["path"]), []).append(proposal)
 
-    else:
-        raise HTTPException(
-            status_code=400,
-            detail="Only GitHub and GitLab repositories are supported.",
-        )
+    temp = Path(tempfile.mkdtemp(prefix="aishield-remediate-"))
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update({
+        "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": str(_askpass(temp)), "AISHIELD_GIT_USERNAME": username, "AISHIELD_GIT_TOKEN": token,
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+        **{f"GIT_{who}_{key}": value for who in ("AUTHOR", "COMMITTER") for key, value in BOT.items()},
+    })
 
-    # -------------------------------------------------------------
-    # Validate all proposals before cloning.
-    # -------------------------------------------------------------
+    def git(args: list[str], status: int, problem: str, data: bytes | None = None, timeout: int = 60, cwd: Path | None = None) -> bytes:
+        result = run_git([*GIT_SAFETY, *args], cwd or repo, env, data, timeout)
+        if result.returncode:
+            logger.error("Remediation Git step failed | step=%s | error=%s", args[0], _git_error(result, token))
+            raise HTTPException(status, problem + " No branch was pushed.")
+        return result.stdout
 
-    if not patches:
-        raise HTTPException(
-            status_code=400,
-            detail="No accepted fixes were supplied.",
-        )
-
-    validated_patches = []
-
-    for proposal in patches:
-        if not isinstance(proposal, dict):
-            raise HTTPException(
-                status_code=400,
-                detail="Invalid remediation proposal.",
-            )
-
-        try:
-            rel = safe_relative_path(proposal["path"])
-
-        except KeyError as exc:
-            raise HTTPException(
-                status_code=400,
-                detail="A remediation proposal is missing its target path.",
-            ) from exc
-
-        patch = proposal.get("patch")
-
-        if not isinstance(patch, str):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Invalid patch supplied for {rel}.",
-            )
-
-        # Normalize leading BOM/whitespace once.
-        # Use this exact value for validation and Git application.
-        patch = patch.lstrip("\ufeff\r\n\t ")
-
-        ok, message = validate_diff(
-            patch,
-            rel,
-        )
-
-        if not ok:
-            raise HTTPException(
-                status_code=422,
-                detail=f"Patch rejected for {rel}: {message}",
-            )
-
-        validated_patches.append(
-            {
-                **proposal,
-                "path": rel,
-                "patch": patch,
-            }
-        )
-
-    # -------------------------------------------------------------
-    # Temporary isolated repository.
-    # -------------------------------------------------------------
-
-    temp = Path(
-        tempfile.mkdtemp(
-            prefix="aishield-remediate-"
-        )
-    )
-
-    askpass = temp / "askpass.sh"
-
-    askpass.write_text(
-        '#!/bin/sh\n'
-        'case "$1" in '
-        '*Username*) printf "%s\\n" "$AISHIELD_GIT_USERNAME" ;; '
-        '*) printf "%s\\n" "$AISHIELD_GIT_TOKEN" ;; '
-        'esac\n',
-        encoding="utf-8",
-    )
-
-    askpass.chmod(0o700)
-
-    env = os.environ.copy()
-
-    env.update(
-        {
-            "GIT_TERMINAL_PROMPT": "0",
-            "GIT_ASKPASS": str(askpass),
-            "AISHIELD_GIT_USERNAME": username,
-            "AISHIELD_GIT_TOKEN": token,
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_LFS_SKIP_SMUDGE": "1",
-        }
-    )
-
+    repo = temp / "repo"
     try:
-        # ---------------------------------------------------------
-        # Clone repository.
-        # ---------------------------------------------------------
-
-        clone = run_git(
-            [
-                "-c",
-                "http.followRedirects=false",
-                "-c",
-                "http.sslVerify=true",
-                "-c",
-                "protocol.file.allow=never",
-                "clone",
-                "--no-checkout",
-                "--filter=blob:none",
-                repository_url,
-                "repo",
-            ],
-            temp,
-            env,
-            timeout=120,
-        )
-
-        if clone.returncode:
-            logger.error(
-                "Repository clone failed: %s",
-                _git_error(clone),
-            )
-
-            raise HTTPException(
-                status_code=502,
-                detail=(
-                    "Could not clone the repository. "
-                    "Check repository access and token permissions."
-                ),
-            )
-
-        repo = temp / "repo"
-
-        # ---------------------------------------------------------
-        # Fetch source branch or repository history.
-        # ---------------------------------------------------------
-
-        if source_branch and source_branch != "default":
-            fetch = run_git(
-                [
-                    "fetch",
-                    "--filter=blob:none",
-                    "origin",
-                    source_branch,
-                ],
-                repo,
-                env,
-                timeout=120,
-            )
-
-        else:
-            fetch = run_git(
-                [
-                    "fetch",
-                    "--filter=blob:none",
-                    "origin",
-                ],
-                repo,
-                env,
-                timeout=120,
-            )
-
-        if fetch.returncode:
-            logger.warning(
-                "Source branch fetch failed; trying exact commit: %s",
-                _git_error(fetch),
-            )
-
-            fetch = run_git(
-                [
-                    "fetch",
-                    "--depth=1",
-                    "origin",
-                    commit_sha,
-                ],
-                repo,
-                env,
-                timeout=120,
-            )
-
-        if fetch.returncode:
-            logger.error(
-                "Scanned commit fetch failed: %s",
-                _git_error(fetch),
-            )
-
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    "The scanned commit is no longer fetchable. "
-                    "Run a fresh scan before remediation."
-                ),
-            )
-
-        # ---------------------------------------------------------
-        # Verify scanned commit.
-        # ---------------------------------------------------------
-
-        verify = run_git(
-            [
-                "cat-file",
-                "-e",
-                f"{commit_sha}^{{commit}}",
-            ],
-            repo,
-            env,
-        )
-
-        if verify.returncode:
-            fetch_exact = run_git(
-                [
-                    "fetch",
-                    "--depth=1",
-                    "origin",
-                    commit_sha,
-                ],
-                repo,
-                env,
-                timeout=120,
-            )
-
-            if fetch_exact.returncode:
-                logger.error(
-                    "Exact commit fetch failed: %s",
-                    _git_error(fetch_exact),
-                )
-
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
-                        "The scanned commit is not available from "
-                        "the repository. Run a fresh scan."
-                    ),
-                )
-
-        # ---------------------------------------------------------
-        # Checkout scanned commit.
-        # ---------------------------------------------------------
-
-        checkout = run_git(
-            [
-                "checkout",
-                "-b",
-                branch_name,
-                commit_sha,
-            ],
-            repo,
-            env,
-        )
-
-        if checkout.returncode:
-            logger.error(
-                "Remediation branch checkout failed: %s",
-                _git_error(checkout),
-            )
-
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    "Could not create remediation branch. "
-                    "The branch may already exist locally or the "
-                    "scanned commit may be unavailable."
-                ),
-            )
-
-        accepted = []
-
-        # ---------------------------------------------------------
-        # Apply patches.
-        # ---------------------------------------------------------
-
-        for proposal in validated_patches:
-            rel = proposal["path"]
-            patch = proposal["patch"]
-
-            # Prevent symlink traversal.
-            target = repo
-
-            for part in PurePosixPath(rel).parts:
-                target = target / part
-
-                if target.is_symlink():
-                    raise HTTPException(
-                        status_code=422,
-                        detail=(
-                            f"Target path {rel} traverses a symlink; "
-                            "no branch was pushed."
-                        ),
-                    )
-
-            if not target.is_file():
-                raise HTTPException(
-                    status_code=422,
-                    detail=(
-                        f"Target path {rel} is not an existing "
-                        "regular file; no branch was pushed."
-                    ),
-                )
-
-            # Revalidate the exact normalized patch.
-            ok, message = validate_diff(
-                patch,
-                rel,
-            )
-
-            if not ok:
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"Patch rejected for {rel}: {message}",
-                )
-
-            # -----------------------------------------------------
-            # Check applicability before applying.
-            # -----------------------------------------------------
-
-            check = run_git(
-                [
-                    "apply",
-                    "--check",
-                    "--whitespace=error",
-                ],
-                repo,
-                env,
-                input_text=patch,
-            )
-
-            if check.returncode:
-                error = _git_error(check)
-
-                logger.error(
-                    "Git patch check failed | "
-                    "file=%s | finding_id=%s | error=%s",
-                    rel,
-                    proposal.get("finding_id"),
-                    error,
-                )
-
-                raise HTTPException(
-                    status_code=422,
-                    detail=(
-                        f"Patch does not apply cleanly for {rel}. "
-                        f"Git error: {error}. "
-                        "No branch was pushed."
-                    ),
-                )
-
-            # -----------------------------------------------------
-            # Apply patch.
-            # -----------------------------------------------------
-
-            applied = run_git(
-                [
-                    "apply",
-                    "--whitespace=error",
-                ],
-                repo,
-                env,
-                input_text=patch,
-            )
-
-            if applied.returncode:
-                error = _git_error(applied)
-
-                logger.error(
-                    "Git patch application failed | "
-                    "file=%s | error=%s",
-                    rel,
-                    error,
-                )
-
-                raise HTTPException(
-                    status_code=422,
-                    detail=(
-                        f"Patch application failed for {rel}. "
-                        f"Git error: {error}. "
-                        "No branch was pushed."
-                    ),
-                )
-
-            accepted.append(rel)
-
-        if not accepted:
-            raise HTTPException(
-                status_code=400,
-                detail="No accepted fixes were supplied.",
-            )
-
-        # ---------------------------------------------------------
-        # Check combined diff.
-        # ---------------------------------------------------------
-
-        diffcheck = run_git(
-            [
-                "diff",
-                "--check",
-            ],
-            repo,
-            env,
-        )
-
-        if diffcheck.returncode:
-            error = _git_error(diffcheck)
-
-            logger.error(
-                "Combined patch validation failed: %s",
-                error,
-            )
-
-            raise HTTPException(
-                status_code=422,
-                detail=(
-                    f"Combined patch set failed git diff --check: "
-                    f"{error}. No branch was pushed."
-                ),
-            )
-
-        # ---------------------------------------------------------
-        # Verify modified files.
-        # ---------------------------------------------------------
-
-        status = run_git(
-            [
-                "status",
-                "--porcelain",
-            ],
-            repo,
-            env,
-        )
-
-        if status.returncode:
-            raise HTTPException(
-                status_code=500,
-                detail="Could not inspect modified repository files.",
-            )
-
-        changed = sorted(
-            {
-                line[3:]
-                for line in status.stdout.splitlines()
-                if len(line) > 3
-            }
-        )
-
-        if set(changed) != set(accepted):
-            logger.error(
-                "Unexpected modified files | expected=%s | actual=%s",
-                accepted,
-                changed,
-            )
-
-            raise HTTPException(
-                status_code=422,
-                detail=(
-                    "Combined changes include unexpected files; "
-                    "no branch was pushed."
-                ),
-            )
-
-        # ---------------------------------------------------------
-        # Configure Git identity.
-        # ---------------------------------------------------------
-
-        config_name = run_git(
-            [
-                "config",
-                "user.name",
-                "AIShield Bot",
-            ],
-            repo,
-            env,
-        )
-
-        config_email = run_git(
-            [
-                "config",
-                "user.email",
-                "aishield-bot@users.noreply.github.com",
-            ],
-            repo,
-            env,
-        )
-
-        if config_name.returncode or config_email.returncode:
-            raise HTTPException(
-                status_code=500,
-                detail="Could not configure remediation commit identity.",
-            )
-
-        # ---------------------------------------------------------
-        # Stage changes.
-        # ---------------------------------------------------------
-
-        add = run_git(
-            [
-                "add",
-                "--",
-                *changed,
-            ],
-            repo,
-            env,
-        )
-
-        if add.returncode:
-            logger.error(
-                "Git staging failed: %s",
-                _git_error(add),
-            )
-
-            raise HTTPException(
-                status_code=500,
-                detail="Could not stage the validated patch set.",
-            )
-
-        # ---------------------------------------------------------
-        # Commit.
-        # ---------------------------------------------------------
-
-        session_ids = sorted(
-            {
-                str(item.get("session_id"))
-                for item in validated_patches
-                if item.get("session_id")
-            }
-        )
-
-        finding_ids = sorted(
-            {
-                str(item.get("finding_id"))
-                for item in validated_patches
-                if item.get("finding_id")
-            }
-        )
-
-        commit_body = [
-            f"AIShield scan commit: {commit_sha}"
-        ]
-
-        if session_ids:
-            commit_body.append(
-                "AIShield remediation session: "
-                + ", ".join(session_ids)
-            )
-
-        if finding_ids:
-            commit_body.append(
-                "AIShield finding IDs: "
-                + ", ".join(finding_ids)
-            )
-
-        commit_message = (
-            "fix(security): apply AIShield-approved fixes"
-        )
-
-        commit = run_git(
-            [
-                "commit",
-                "-m",
-                commit_message,
-                "-m",
-                "\n\n".join(commit_body),
-            ],
-            repo,
-            env,
-        )
-
-        if commit.returncode:
-            logger.error(
-                "Remediation commit failed: %s",
-                _git_error(commit),
-            )
-
-            raise HTTPException(
-                status_code=500,
-                detail="Could not create the remediation commit.",
-            )
-
-        # ---------------------------------------------------------
-        # Push.
-        # ---------------------------------------------------------
-
-        push = run_git(
-            [
-                "push",
-                "origin",
-                f"HEAD:refs/heads/{branch_name}",
-            ],
-            repo,
-            env,
-            timeout=120,
-        )
-
-        if push.returncode:
-            logger.error(
-                "Git push failed: %s",
-                _git_error(push),
-            )
-
-            raise HTTPException(
-                status_code=502,
-                detail=(
-                    "Git host rejected the push. "
-                    "Check token write permissions and branch protection."
-                ),
-            )
-
-        # ---------------------------------------------------------
-        # Return result.
-        # ---------------------------------------------------------
-
-        head = run_git(
-            [
-                "rev-parse",
-                "HEAD",
-            ],
-            repo,
-            env,
-        )
-
-        if head.returncode:
-            raise HTTPException(
-                status_code=500,
-                detail="Could not retrieve remediation commit SHA.",
-            )
-
-        return {
-            "branch_name": branch_name,
-            "commit_sha": head.stdout.strip(),
-            "changed_files": changed,
-            "commit_message": commit_message,
-            "session_ids": session_ids,
-            "finding_ids": finding_ids,
-        }
-
+        git(["clone", "--quiet", "--no-checkout", "--no-tags", "--filter=blob:none", repository_url, "repo"], 502,
+            "Could not clone the repository. Check repository access and token permissions.", timeout=180, cwd=temp)
+        if git(["ls-remote", "--heads", "origin", f"refs/heads/{branch_name}"], 502, "Could not list the repository's branches.").strip():
+            raise HTTPException(409, f"The branch {branch_name} already exists. Choose another name. No branch was pushed.")
+        if run_git(["cat-file", "-e", f"{commit_sha}^{{commit}}"], repo, env).returncode:
+            git(["fetch", "--quiet", "--filter=blob:none", "origin", commit_sha], 409,
+                "The scanned commit is no longer available from the repository. Run a fresh scan.", timeout=120)
+        commit = git(["rev-parse", "--verify", f"{commit_sha}^{{commit}}"], 409, "The scanned commit could not be read. Run a fresh scan.").decode().strip()
+        git(["read-tree", commit], 500, "Could not read the scanned commit.")
+
+        for path, group in sorted(by_path.items()):
+            entry = git(["ls-tree", "-z", commit, "--", f":(literal){path}"], 500, f"Could not read {path}.").decode("utf-8", "replace")
+            match = re.match(r"(100644|100755) blob ([0-9a-f]{40,64})\t", entry)
+            if not match:
+                raise HTTPException(422, f"{path} is not a regular file at the scanned commit. No branch was pushed.")
+            mode, blob = match.groups()
+            try:
+                source = git(["cat-file", "blob", blob], 502, f"Could not read {path}.", timeout=120).decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise HTTPException(422, f"{path} is not UTF-8 text. No branch was pushed.") from exc
+            if any(p["source_hash"] != content_hash(source) for p in group):
+                raise HTTPException(409, f"{path} differs from the version the fix was written for. Run a fresh scan. No branch was pushed.")
+            try:
+                updated = combined_text(source, group)
+            except ed.EditError as exc:
+                raise HTTPException(409, f"The accepted fixes for {path} do not fit together. Accept fewer of them, then push again. No branch was pushed.") from exc
+            new_blob = git(["hash-object", "-w", "--stdin"], 500, f"Could not store {path}.", data=updated.encode("utf-8")).decode().strip()
+            git(["update-index", "-z", "--index-info"], 500, f"Could not update {path}.", data=f"{mode} {new_blob}\t{path}\0".encode("utf-8"))
+
+        tree = git(["write-tree"], 500, "Could not create the remediation commit.").decode().strip()
+        changed = [x for x in git(["diff-tree", "-r", "-z", "--no-renames", "--name-only", commit, tree], 500, "Could not check the changed files.").decode("utf-8").split("\0") if x]
+        if sorted(changed) != sorted(by_path):
+            raise HTTPException(500, "The commit would change unexpected files. No branch was pushed.")
+
+        finding_ids = sorted({str(x) for p in proposals for x in (p.get("finding_ids") or [p.get("finding_id")]) if x})
+        message = "\n".join([
+            "fix(security): apply AIShield-approved fixes", "",
+            *(f"- {p['path']}:{p.get('line') or '?'} {' '.join(str(p.get('title') or 'security finding').split())[:120]}" for p in sorted(proposals, key=lambda x: (x["path"], sort_key(x)))), "",
+            f"AIShield scan commit: {commit}", f"AIShield finding IDs: {', '.join(finding_ids)}", ""])
+        head = git(["commit-tree", tree, "-p", commit, "-F", "-"], 500, "Could not create the remediation commit.", data=message.encode("utf-8")).decode().strip()
+        # The empty lease makes the push fail if somebody created the branch in the meantime.
+        git(["push", "--quiet", f"--force-with-lease=refs/heads/{branch_name}:", "origin", f"{head}:refs/heads/{branch_name}"], 502,
+            "The Git host rejected the push. Check the token's write permission and the branch rules.", timeout=180)
+        return {"branch_name": branch_name, "commit_sha": head, "changed_files": sorted(changed), "finding_ids": finding_ids}
     except subprocess.TimeoutExpired as exc:
-        logger.exception(
-            "Git operation timed out during remediation."
-        )
-
-        raise HTTPException(
-            status_code=504,
-            detail="A Git operation timed out.",
-        ) from exc
-
+        logger.error("Remediation Git step timed out")
+        raise HTTPException(504, "A Git operation timed out. Check whether the branch exists before trying again.") from exc
     finally:
-        # Remove credentials from the environment mapping.
         env.pop("AISHIELD_GIT_TOKEN", None)
-        env.pop("AISHIELD_GIT_USERNAME", None)
+        shutil.rmtree(temp, onerror=_make_writable)
 
-        # Remove temporary clone and askpass helper.
-        shutil.rmtree(
-            temp,
-            ignore_errors=True,
-        )
+
+def _make_writable(remove, path, _error) -> None:
+    """Git marks object files read-only, which stops Windows from deleting them."""
+    try:
+        os.chmod(path, 0o700)
+        remove(path)
+    except OSError:
+        logger.warning("A temporary remediation file could not be removed")

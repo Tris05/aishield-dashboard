@@ -27,6 +27,10 @@ def ensure_indexes(db: Any) -> None:
     db.scans.create_index([("project_id", 1), ("created_at", -1)])
     db.remediation_sessions.create_index([("session_id", 1)], unique=True)
     db.fix_proposals.create_index([("fix_id", 1)], unique=True)
+    db.fix_proposals.create_index([("session_id", 1)])
+    db.fix_pushes.create_index([("project_id", 1), ("branch_name", 1)])
+    db.fix_pushes.create_index([("session_id", 1)])
+    db.fix_proposals.create_index([("scan_id", 1)])
 
 def close_database() -> None:
     global _client

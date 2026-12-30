@@ -1,25 +1,10 @@
-import os, unittest
+import unittest
 from unittest.mock import patch
 from fastapi.testclient import TestClient
 from app.main import app
 from app import main as main_module
 
-class FakeResult:
-    def __init__(self, inserted_id=None): self.inserted_id=inserted_id
-class FakeCollection:
-    def __init__(self): self.docs=[]
-    def find_one(self, query):
-        for d in self.docs:
-            if all(d.get(k)==v for k,v in query.items()): return d.copy()
-        return None
-    def insert_one(self, doc): self.docs.append(doc.copy()); return FakeResult()
-    def update_one(self, query, update):
-        for d in self.docs:
-            if all(d.get(k)==v for k,v in query.items()): d.update(update.get("$set",{})); break
-    def find(self, query): return [d.copy() for d in self.docs if all(d.get(k)==v for k,v in query.items())]
-    def create_index(self, *args, **kwargs): return "fake-index"
-class FakeDB:
-    def __init__(self): self.projects=FakeCollection();self.scans=FakeCollection();self.remediation_sessions=FakeCollection();self.fix_proposals=FakeCollection()
+from fakes import FakeDB
 
 class ApiSmokeTests(unittest.TestCase):
     def setUp(self):

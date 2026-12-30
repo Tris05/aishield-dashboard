@@ -21,7 +21,9 @@ class Settings:
         item.strip() for item in os.getenv("BACKEND_CORS_ORIGINS", "http://localhost:3000").split(",") if item.strip()
     )
     gemini_api_key: str = os.getenv("GEMINI_API_KEY", "")
-    gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+    gemini_model: str = os.getenv("GEMINI_MODEL", "").strip() or "gemini-3.8-flash"
+    fix_workers: int = max(1, min(8, int(os.getenv("FIX_WORKERS", "3"))))
+    max_fixes_per_scan: int = int(os.getenv("MAX_FIXES_PER_SCAN", "150"))
     max_report_bytes: int = int(os.getenv("MAX_REPORT_BYTES", "10000000"))
     max_source_file_bytes: int = int(os.getenv("MAX_SOURCE_FILE_BYTES", "300000"))
     gitlab_base_url: str = os.getenv("GITLAB_BASE_URL", "https://gitlab.com").rstrip("/")

@@ -1,14 +1,14 @@
 from __future__ import annotations
 from datetime import datetime, timezone
-import json, secrets
-from fastapi import FastAPI, Depends, HTTPException, Header
+from urllib.parse import quote
+import json, logging, re, secrets
+from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from .config import settings
 from .database import get_database, ensure_indexes, close_database
-from .schemas import ScanUpload, ConsentRequest, DecisionsRequest, ApplyRequest
+from .schemas import ScanUpload, ConsentRequest, DecisionsRequest, ApplyRequest, GenerateRequest
 from .security import require_ingest_token, require_viewer_token, validate_public_repo_url, sha256, new_token
-from .services.source import fetch_source
-from .services.gemini import generate_patch
+from .services import packages, remediation, verification
 from .services.patching import apply_and_push
 from .services.gitlab_trigger import trigger_verification
 
@@ -46,7 +46,10 @@ def upload_scan(payload: ScanUpload) -> dict:
     db.scans.insert_one(scan)
     # Keep the most recently uploaded scan as the current report; all previous scan documents remain stored.
     db.projects.update_one({"project_id":project_id},{"$set":{"latest_scan_id":scan_id,"updated_at":now}})
-    return {"project_id":project_id,"scan_id":scan_id,"scan_status":status,"dashboard_url":f"{settings.public_base_url}/s/{viewer_token}","message":"Report stored. Share the dashboard URL only with intended viewers."}
+    try: compared=verification.record_scan(db,scan)
+    except Exception:  # the report is stored, so a failed comparison must not fail the pipeline
+        logging.getLogger(__name__).exception("A scan could not be compared with the pushed fixes"); compared=0
+    return {"project_id":project_id,"scan_id":scan_id,"scan_status":status,"compared_fix_branches":compared,"dashboard_url":f"{settings.public_base_url}/s/{viewer_token}","message":"Report stored. Share the dashboard URL only with intended viewers."}
 
 def _get_scan_by_token(db, token: str) -> dict:
     scan=db.scans.find_one({"access_token_hash":sha256(token)})
@@ -56,15 +59,14 @@ def _get_scan_by_token(db, token: str) -> dict:
 @app.get("/api/v1/public/scans/{access_token}")
 def public_scan(access_token: str) -> dict:
     scan=_get_scan_by_token(get_database(),access_token)
-    return {"project_id":scan["project_id"],"scan_id":scan["scan_id"],"repository_url":scan["repository_url"],"provider":scan["provider"],"branch":scan["branch"],"commit_sha":scan.get("commit_sha"),"scan_status":scan["scan_status"],"created_at":scan["created_at"].isoformat(),"report":scan["report"]}
+    return {"project_id":scan["project_id"],"scan_id":scan["scan_id"],"repository_url":scan["repository_url"],"provider":scan["provider"],"branch":scan["branch"],"commit_sha":scan.get("commit_sha"),"scan_status":scan["scan_status"],"created_at":scan["created_at"].isoformat(),"report":scan["report"],"not_fixable":remediation.not_fixable(scan),"packages":packages.overview(list(remediation.findings_by_id(scan).values()))}
 
 @app.post("/api/v1/public/scans/{access_token}/remediation/sessions")
 def create_remediation_session(access_token: str, body: ConsentRequest) -> dict:
     if not body.consent: raise HTTPException(403,"AI remediation requires explicit consent.")
     db=get_database(); scan=_get_scan_by_token(db,access_token)
-    findings=scan.get("report",{}).get("findings",[])
-    by_id={str(item.get("id")):item for item in findings if isinstance(item,dict)}
-    ids=body.finding_ids or [fid for fid,item in by_id.items() if item.get("severity") in {"critical","high","medium"} and item.get("path") and item.get("line")]
+    by_id=remediation.findings_by_id(scan)
+    ids=body.finding_ids or remediation.fixable_ids(scan)
     if not ids or any(fid not in by_id for fid in ids): raise HTTPException(400,"Select valid finding IDs from this scan.")
     session_id="rem_"+secrets.token_hex(12); now=datetime.now(timezone.utc)
     db.remediation_sessions.insert_one({"session_id":session_id,"scan_id":scan["scan_id"],"project_id":scan["project_id"],"access_token_hash":sha256(access_token),"status":"consented","consent":True,"finding_ids":ids,"decisions":{},"created_at":now,"updated_at":now})
@@ -77,39 +79,34 @@ def _session(db, session_id: str, viewer_token: str) -> tuple[dict,dict]:
     if not scan: raise HTTPException(404,"Source scan no longer exists.")
     return session,scan
 
-@app.post("/api/v1/remediation/sessions/{session_id}/generate")
-def generate_fixes(session_id: str, viewer_token: str=Depends(require_viewer_token)) -> dict:
+def _session_view(db, session: dict) -> dict:
+    proposals=remediation.current_proposals(db,session)
+    pending=sum(p["status"] in remediation.PENDING for p in proposals)
+    return {"session_id":session["session_id"],"status":"generating" if pending else session.get("status"),"pending":pending,"proposals":[remediation.public(p) for p in proposals],"pushes":[{k:x.get(k) for k in ("push_id","branch_name","commit_sha","changed_files","compare_url","fix_ids","verification","recheck","pushed_at")} for x in sorted(db.fix_pushes.find({"session_id":session["session_id"]}),key=lambda x:x["pushed_at"])]}
+
+@app.get("/api/v1/remediation/sessions/{session_id}")
+def get_session(session_id: str, viewer_token: str=Depends(require_viewer_token)) -> dict:
+    db=get_database(); session,_=_session(db,session_id,viewer_token)
+    return _session_view(db,session)
+
+@app.post("/api/v1/remediation/sessions/{session_id}/generate",status_code=202)
+def generate_fixes(session_id: str, body: GenerateRequest | None=None, viewer_token: str=Depends(require_viewer_token)) -> dict:
+    """Start generation in the background. The dashboard then reads the session until nothing is pending."""
     db=get_database(); session,scan=_session(db,session_id,viewer_token)
     if not session.get("consent"): raise HTTPException(403,"Consent is required.")
-    commit_sha=str(scan.get("commit_sha") or "")
-    if not __import__("re").fullmatch(r"[0-9a-fA-F]{7,64}", commit_sha):
+    known=remediation.findings_by_id(scan)
+    if not settings.gemini_api_key and not any(packages.is_package_finding(known[x]) for x in (body and body.finding_ids or session["finding_ids"]) if x in known): raise HTTPException(503,"AI fixes are not set up on this dashboard. Add GEMINI_API_KEY to the backend.")
+    if not re.fullmatch(r"[0-9a-fA-F]{7,64}", str(scan.get("commit_sha") or "")):
         raise HTTPException(409,"This scan does not contain a valid commit SHA. Run a fresh scan with commit metadata before remediation.")
-    finding_map={str(x.get("id")):x for x in scan.get("report",{}).get("findings",[]) if isinstance(x,dict)}
-    proposals=[]
-    for finding_id in session["finding_ids"]:
-        finding=finding_map[finding_id]
-        if finding.get("category") not in {"sast","ai-code-security","llm-application-security","secure-coding"} or not finding.get("path") or not finding.get("line"):
-            proposals.append({"finding_id":finding_id,"status":"ineligible","message":"This finding category or location is not supported by the initial remediation workflow."}); continue
-        fix_id="fix_"+secrets.token_hex(10); now=datetime.now(timezone.utc)
-        try:
-            source=fetch_source(scan["repository_url"],commit_sha,str(finding.get("path")))
-            patch,message=generate_patch(finding,source)
-        except HTTPException as exc:
-            patch=""
-            message=str(exc.detail)
-        proposal={"fix_id":fix_id,"session_id":session_id,"finding_id":finding_id,"path":finding["path"],"patch":patch,"status":"proposed" if patch else "rejected","decision":"pending","validation_message":message,"created_at":now}
-        db.fix_proposals.insert_one(proposal)
-        proposals.append({"fix_id":fix_id,"finding_id":finding_id,"path":finding["path"],"patch":patch,"status":proposal["status"],"decision":"pending","validation_message":message})
-    db.remediation_sessions.update_one({"session_id":session_id},{"$set":{"status":"proposals_generated","updated_at":datetime.now(timezone.utc)}})
-    return {"session_id":session_id,"proposals":proposals}
+    body=body or GenerateRequest()
+    queued=remediation.start(db,session,scan,body.finding_ids or session["finding_ids"],(body.git_token or "").strip())
+    session,_=_session(db,session_id,viewer_token)
+    return {**_session_view(db,session),"queued":queued}
 
 @app.patch("/api/v1/remediation/sessions/{session_id}/decisions")
 def save_decisions(session_id: str, body: DecisionsRequest, viewer_token: str=Depends(require_viewer_token)) -> dict:
-    db=get_database(); session,scan=_session(db,session_id,viewer_token)
-    allowed={x["fix_id"] for x in db.fix_proposals.find({"session_id":session_id,"status":"proposed"})}
-    if any(fid not in allowed or decision not in {"accepted","rejected"} for fid,decision in body.decisions.items()): raise HTTPException(400,"Decision contains an unknown fix or invalid value.")
-    for fid,decision in body.decisions.items(): db.fix_proposals.update_one({"fix_id":fid,"session_id":session_id},{"$set":{"decision":decision}})
-    db.remediation_sessions.update_one({"session_id":session_id},{"$set":{"decisions":body.decisions,"updated_at":datetime.now(timezone.utc)}})
+    db=get_database(); session,_=_session(db,session_id,viewer_token)
+    remediation.decide(db,session,body.decisions)
     return {"status":"saved","decisions":body.decisions}
 
 @app.post("/api/v1/remediation/sessions/{session_id}/apply")
@@ -117,17 +114,21 @@ def apply_fixes(session_id: str, body: ApplyRequest, viewer_token: str=Depends(r
     db=get_database(); session,scan=_session(db,session_id,viewer_token)
     proposals=list(db.fix_proposals.find({"session_id":session_id,"status":"proposed","decision":"accepted"}))
     if not proposals: raise HTTPException(400,"No fixes have been accepted.")
+    if body.fix_ids is not None and set(body.fix_ids)!={p["fix_id"] for p in proposals}:
+        raise HTTPException(409,"The accepted fixes changed since the page was loaded. Reload the page and check them. No branch was pushed.")
     if not body.git_token.strip():
         raise HTTPException(400,"A repository write token is required.")
     if not scan.get("commit_sha"):
         raise HTTPException(409,"The scan has no commit SHA; run a fresh scan before applying fixes.")
-    result=apply_and_push(scan["repository_url"],str(scan["commit_sha"]),str(scan.get("branch") or ""),body.branch_name,proposals,body.git_token)
+    result=apply_and_push(scan["repository_url"],str(scan["commit_sha"]),str(scan.get("branch") or ""),body.branch_name.strip(),proposals,body.git_token)
     try:
-        verification=trigger_verification(scan["repository_url"],body.branch_name)
+        triggered=trigger_verification(scan["repository_url"],result["branch_name"])
     except Exception as exc:
-        verification={"status":"trigger_failed","message":f"Branch was pushed, but verification trigger failed ({type(exc).__name__})."}
-    db.remediation_sessions.update_one({"session_id":session_id},{"$set":{"status":"pushed","branch_name":body.branch_name,"commit_sha":result["commit_sha"],"verification":verification,"updated_at":datetime.now(timezone.utc)}})
-    # Derive the public compare/new PR URL. Users create PR/MR manually in this POC.
-    p=scan["repository_url"].rstrip("/")
-    compare_url=(f"{p}/compare/{scan.get('branch','main')}...{body.branch_name}" if scan["provider"]=="github" else f"{p}/-/compare/{scan.get('branch','main')}...{body.branch_name}")
-    return {"status":"pushed","branch_name":body.branch_name,"commit_sha":result["commit_sha"],"changed_files":result["changed_files"],"compare_url":compare_url,"verification":verification,"message":"Fixes pushed in one commit. Review the branch and create a Pull Request / Merge Request manually."}
+        triggered={"status":"trigger_failed","message":f"Branch was pushed, but verification trigger failed ({type(exc).__name__})."}
+    p=scan["repository_url"].rstrip("/"); base,head=quote(str(scan.get("branch") or "main"),safe="/"),quote(result["branch_name"],safe="/")
+    compare_url=f"{p}/compare/{base}...{head}" if scan["provider"]=="github" else f"{p}/-/compare/{base}...{head}"
+    answer={"status":"pushed","branch_name":result["branch_name"],"commit_sha":result["commit_sha"],"changed_files":result["changed_files"],"compare_url":compare_url,"verification":triggered,"message":"Fixes pushed in one commit. Review the branch, run your tests, then create a Pull Request / Merge Request."}
+    for item in proposals: db.fix_proposals.update_one({"fix_id":item["fix_id"]},{"$set":{"status":"pushed"}})
+    db.fix_pushes.insert_one({"push_id":"push_"+secrets.token_hex(10),"project_id":scan["project_id"],"scan_id":scan["scan_id"],"session_id":session_id,"branch_name":result["branch_name"],"commit_sha":result["commit_sha"],"changed_files":result["changed_files"],"compare_url":compare_url,"finding_ids":result["finding_ids"],"fix_ids":[x["fix_id"] for x in proposals],"verification":triggered,"recheck":None,"pushed_at":datetime.now(timezone.utc).isoformat()})
+    db.remediation_sessions.update_one({"session_id":session_id},{"$set":{"status":"pushed","updated_at":datetime.now(timezone.utc)}})
+    return answer

@@ -20,7 +20,12 @@ class ScanUpload(BaseModel):
 
 class ConsentRequest(BaseModel):
     consent: bool
-    finding_ids: list[str] = Field(default_factory=list, max_length=100)
+    finding_ids: list[str] = Field(default_factory=list, max_length=5000)
+
+class GenerateRequest(BaseModel):
+    finding_ids: list[str] = Field(default_factory=list, max_length=5000)
+    # Only for private repositories. Used to read the affected files, never stored.
+    git_token: str | None = Field(default=None, max_length=500)
 
 class DecisionsRequest(BaseModel):
     decisions: dict[str, str]
@@ -28,3 +33,5 @@ class DecisionsRequest(BaseModel):
 class ApplyRequest(BaseModel):
     git_token: str = Field(min_length=10, max_length=500)
     branch_name: str = Field(min_length=1, max_length=200)
+    # The fixes shown as accepted on the page. The push stops when they differ from the saved decisions.
+    fix_ids: list[str] | None = Field(default=None, max_length=5000)

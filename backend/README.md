@@ -24,15 +24,48 @@ Health: `http://localhost:8000/api/v1/health`; readiness (checks MongoDB): `http
 - `PUBLIC_BASE_URL`: deployed Next.js frontend origin.
 - `BACKEND_CORS_ORIGINS`: comma-separated frontend origins.
 - `GEMINI_API_KEY`: set only if you want remediation enabled; never expose it to the browser.
+- `GEMINI_MODEL`: defaults to `gemini-3.8-flash`. Google retired `gemini-2.5-flash`, so replace it if your deployment still sets it.
+- `FIX_WORKERS` (3) and `MAX_FIXES_PER_SCAN` (150): fixes written at the same time, and the limit per report.
 
 ## API overview
 
 - `POST /api/v1/scans/upload` — Bearer scanner-ingest token; stores report and issues an unguessable dashboard URL.
 - `GET /api/v1/public/scans/{access_token}` — public bearer-link access to a report.
 - `POST /api/v1/public/scans/{access_token}/remediation/sessions` — explicit consent and session creation.
-- `POST /api/v1/remediation/sessions/{session_id}/generate` — retrieves only finding files at the scanned commit and asks Gemini for proposals.
+- `POST /api/v1/remediation/sessions/{session_id}/generate` — starts writing fixes in the background and returns at once. Optional body: `finding_ids` to add findings, and `git_token` to read a private repository (not stored).
+- `GET /api/v1/remediation/sessions/{session_id}` — progress, proposals and decisions.
 - `PATCH /api/v1/remediation/sessions/{session_id}/decisions` — accepted/rejected fix decisions.
-- `POST /api/v1/remediation/sessions/{session_id}/apply` — requires PAT in request body, applies accepted patches all-or-nothing in a temporary clone, creates one commit and pushes one branch. PAT is not stored.
+- `POST /api/v1/remediation/sessions/{session_id}/apply` — requires PAT in request body, applies accepted fixes all-or-nothing, creates one commit and pushes one new branch. It never pushes to an existing branch. PAT is not stored.
+
+## How a fix is made
+
+1. `services/remediation.py` groups findings that share a file and line, and queues one fix for each group.
+2. `services/edits.py` replaces likely secrets with placeholders. The values stay in memory: neither Gemini nor MongoDB receives them.
+3. `services/gemini.py` sends the rules in `policies/`, the matching guide in `fix-specs/`, the finding and the source. Small files are sent whole; large ones as imports plus the surrounding function.
+4. Gemini returns JSON with exact search and replace edits, an explanation and the risk. It never writes a diff.
+5. The answer is refused when it was cut off, when an edit does not match the file exactly once, when the result is not valid code (Python, JavaScript, TypeScript, JSON), or when it adds a scanner suppression, a credential or an unsafe construct, or removes an access check. Gemini gets one chance to correct it.
+6. The backend creates the diff that the reviewer sees, and reports fixes that change the same code.
+7. The push applies the same edits to the scanned commit, and stops if the file is different.
+
+These checks do not prove that a fix is correct. Review each change, run the project's tests and scan the new branch.
+
+## Package updates
+
+`services/packages.py` groups the findings of one package and chooses the lowest version in the report that fixes all advisories that have a fix. It changes the version in `requirements*.txt` and `constraints*.txt`. Entries with checksums, without a version, or with a limit that excludes the fixed version need a manual update. Reports from scanner versions after 0.2.0 name the fixed version more often.
+
+## Checking a pushed fix
+
+Every uploaded scan of a branch that AIShield pushed is compared with the original report (`services/verification.py`). Line numbers are ignored, because fixes move code. A finding counts as gone only when every scanner stage that reported it finished in the new scan; otherwise it is shown as not checked. The scan of the exact pushed commit takes priority over scans of later commits.
+
+To add a guide for another weakness, follow `fix-specs/_schema.md`.
+
+## Tests
+
+```bash
+python -m unittest discover -s tests
+```
+
+The tests need Git. They use no network, database or Gemini key.
 
 ## Automated verification scan
 

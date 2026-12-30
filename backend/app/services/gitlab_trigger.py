@@ -17,7 +17,7 @@ def trigger_verification(repository_url: str, branch: str) -> dict:
     if not all(required):
         return {
             "status": "not_configured",
-            "message": "Configure the GitLab verification project ID, trigger token and engine image to enable automatic post-remediation scans.",
+            "message": "The result appears here when AIShield runs in the pipeline of the new branch.",
         }
 
     if not settings.gitlab_verification_project_id.isdigit():
