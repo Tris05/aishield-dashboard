@@ -250,6 +250,24 @@ class FlowTests(unittest.TestCase):
         with patch.object(remediation, "fetch_source", side_effect=HTTPException(404, "File not found")):
             self.assertEqual(self.open(["sql"])["sql"]["validation_message"], "File not found")
 
+    def test_the_host_s_refusal_is_explained_and_not_repeated(self):
+        from app.services import source
+        args = ("https://gitlab.com/acme/demo", "a" * 40, "app/main.py")
+        for status, token, expected in ((429, "", "Enter an access token above"), (429, "t", "Wait a few minutes"), (404, "", "enter an access token above"), (401, "t", "Check the token"), (500, "t", "it answered 500")):
+            answer = source.requests.Response()
+            answer.status_code = status
+            with self.subTest(status=status, token=token), patch.object(source.requests, "get", return_value=answer), self.assertRaises(HTTPException) as refused:
+                source.fetch_source(*args, token)
+            self.assertIn(expected, refused.exception.detail)
+        scan = {"repository_url": args[0], "commit_sha": args[1]}
+        for status, requests_made in ((429, 1), (404, 2)):  # a limit stops every download, a missing file only its own
+            files = remediation._Sources(scan, "")
+            with self.subTest(status=status), patch.object(remediation, "fetch_source", side_effect=HTTPException(status, "refused")) as fetch:
+                for path in ("a.py", "a.py", "b.py"):
+                    with self.assertRaises(HTTPException):
+                        files.get(path)
+                self.assertEqual(fetch.call_count, requests_made)
+
 
 class RecheckTests(FlowTests):
     """The scan of the pushed branch reports back to the page that made the fixes."""

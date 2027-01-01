@@ -72,6 +72,13 @@ function severityCount(findings: Finding[], level: string) {
     return findings.filter((f) => normalized(f.severity) === level).length;
 }
 
+function finishedMessage(proposals: Proposal[]) {
+    const ready = proposals.filter((p) => p.status === "proposed").length;
+    const failed = proposals.filter((p) => p.status === "failed").length;
+    const problem = failed ? `${failed} ${failed === 1 ? "fix" : "fixes"} could not be generated. The reason is shown on each one.` : "";
+    return [ready ? `${ready} ${ready === 1 ? "fix is" : "fixes are"} ready. Review each change before accepting it.` : "", problem].filter(Boolean).join(" ") || "Finished. See the result of each finding.";
+}
+
 export default function ReportView({ token }: { token: string }) {
     const [scan, setScan] = useState<Scan | null>(null);
     const [loading, setLoading] = useState(true);
@@ -140,7 +147,7 @@ export default function ReportView({ token }: { token: string }) {
                 const state = await api<SessionState>(`/remediation/sessions/${sessionId}`, token);
                 if (!active) return;
                 show(state);
-                if (!state.pending) { setMessage("All fixes are ready. Review each change before accepting it."); return; }
+                if (!state.pending) { setMessage(finishedMessage(state.proposals)); return; }
             } catch { /* a short interruption; the next poll tries again */ }
             if (active) timer = window.setTimeout(poll, 2500);
         };
@@ -289,6 +296,7 @@ export default function ReportView({ token }: { token: string }) {
                 </div>
                 <label className="token-field">GitHub or GitLab access token<input type="password" value={pat} onChange={(e) => setPat(e.target.value)} placeholder="Private repository: enter it before generating fixes" autoComplete="off" /></label>
                 <p className="muted tiny"><LockKeyhole size={12} />Public repositories need it only for the push. It is sent over HTTPS, used for this report, and never stored.</p>
+                <p className="muted tiny">GitLab: a personal access token with <code>read_repository</code> and <code>write_repository</code>. GitHub: a token with read and write access to the repository’s contents.</p>
                 {!eligible.length && <p className="muted small">No findings currently meet the supported remediation rules. Each finding below explains why it is or is not eligible.</p>}
                 {message && <p className="inline-message" role="status">{message}</p>}
                 {proposals.length > 0 && (

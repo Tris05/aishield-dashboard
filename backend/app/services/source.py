@@ -45,8 +45,11 @@ def fetch_source(repository_url: str, commit_sha: str, path: str, token: str = "
         if response.status_code in (301,302,303,307,308):
             raise HTTPException(502,"Source host redirected the raw file request; refusing an unvalidated redirect.")
         if response.status_code in (401,403): raise HTTPException(403,"The repository host refused access to the source file. Check the token and its read permission.")
-        if response.status_code == 404: raise HTTPException(404,f"File not found at the scanned commit: {safe_path}."+("" if token else " If the repository is private, enter an access token first."))
-        response.raise_for_status()
+        if response.status_code == 404: raise HTTPException(404,f"File not found at the scanned commit: {safe_path}."+("" if token else " If the repository is private, enter an access token above, then try again."))
+        if response.status_code == 429:
+            # Hosts allow few requests per address without a token, and hosted servers share their address with others.
+            raise HTTPException(429,f"{p.hostname} is limiting downloads right now. "+("Wait a few minutes, then try again." if token else "Enter an access token above, then try again."))
+        if response.status_code != 200: raise HTTPException(502,f"{p.hostname} could not deliver the source file (it answered {response.status_code}). Try again in a few minutes.")
         chunks=[]; size=0
         for chunk in response.iter_content(16384):
             size += len(chunk)

@@ -4,6 +4,8 @@ from urllib.parse import quote
 import json, logging, re, secrets
 from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pymongo.errors import ConfigurationError, ServerSelectionTimeoutError
 from .config import settings
 from .database import get_database, ensure_indexes, close_database
 from .schemas import ScanUpload, ConsentRequest, DecisionsRequest, ApplyRequest, GenerateRequest
@@ -15,6 +17,13 @@ from .services.gitlab_trigger import trigger_verification
 
 app=FastAPI(title="AIShield Dashboard API",version="0.1.0",description="Report ingestion and consent-based AI remediation for public repositories.")
 app.add_middleware(CORSMiddleware,allow_origins=list(settings.cors_origins),allow_credentials=False,allow_methods=["GET","POST","PATCH","OPTIONS"],allow_headers=["Authorization","Content-Type","X-AIShield-Viewer-Token"])
+
+# Both errors mean that no database server was reached, so nothing was stored and the scanner may safely try again.
+@app.exception_handler(ConfigurationError)
+@app.exception_handler(ServerSelectionTimeoutError)
+def database_unreachable(_request, exc: Exception) -> JSONResponse:
+    logging.getLogger(__name__).error("The database cannot be reached: %s", exc)
+    return JSONResponse({"detail":"The dashboard cannot reach its database. Its owner should check that the MongoDB cluster is running and that MONGODB_URI is right."},status_code=503)
 
 @app.on_event("shutdown")
 def shutdown() -> None: close_database()

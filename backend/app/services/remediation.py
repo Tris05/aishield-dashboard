@@ -184,11 +184,20 @@ class _Sources:
     def __init__(self, scan: dict, token: str) -> None:
         self._args = (scan["repository_url"], str(scan["commit_sha"]))
         self._token, self._files, self._lock = token, {}, threading.Lock()
+        self._refused: dict[str, HTTPException] = {}
 
     def get(self, path: str) -> str:
         with self._lock:
+            # A refused file is not asked for again, and a host that limits requests ("") is left alone for the whole request.
+            refused = self._refused.get(path) or self._refused.get("")
+            if path not in self._files and refused:
+                raise HTTPException(refused.status_code, refused.detail)
             if path not in self._files:
-                self._files[path] = fetch_source(*self._args, path, self._token)
+                try:
+                    self._files[path] = fetch_source(*self._args, path, self._token)
+                except HTTPException as exc:
+                    self._refused["" if exc.status_code == 429 else path] = exc
+                    raise
             return self._files[path]
 
 
