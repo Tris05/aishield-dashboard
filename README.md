@@ -85,7 +85,7 @@ In the dashboard backend environment, set:
 - `GITLAB_VERIFICATION_PROJECT_ID` — numeric project ID of the scanner project.
 - `GITLAB_VERIFICATION_REF` — scanner project's branch/ref containing the trigger job (usually `main`).
 - `GITLAB_VERIFICATION_TRIGGER_TOKEN` — pipeline trigger token.
-- `GITLAB_VERIFICATION_ENGINE_IMAGE` — published scanner engine image reference, e.g. `registry.gitlab.com/group/aishield-scanner/engine:0.2.2`. Change the version here after each scanner release, and `VERSION` in `frontend/src/app/setup/page.tsx`.
+- `GITLAB_VERIFICATION_ENGINE_IMAGE` — published scanner engine image reference, e.g. `registry.gitlab.com/group/aishield-scanner/engine:0.2.3`. Change the version here after each scanner release, and `VERSION` in `frontend/src/app/setup/page.tsx`.
 
 The scanner project's `.gitlab-ci.yml` includes `scan-requested-public-repository`, which is gated by `AISECURITY_TRIGGERED_SCAN=true`. The dashboard triggers it with the repository URL and newly pushed branch. If this integration isn't configured, remediation still pushes the branch, but the API marks verification `not_configured`. The comparison also works without it when the project's own pipeline runs the AIShield component on the new branch and uploads the report.
 

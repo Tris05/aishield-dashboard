@@ -7,7 +7,7 @@ import { CONFIG_FILE, ciVariables, componentInputs, configGroups, type Setting, 
 export const metadata: Metadata = { title: "Set up GitLab scanning · AIShield" };
 
 // Change the version here after each scanner release.
-const VERSION = "0.2.2";
+const VERSION = "0.2.3";
 const PROJECT = "trisai-secure/eagleshield";
 const PROJECT_URL = `https://gitlab.com/${PROJECT}`;
 const SOURCE_URL = "https://github.com/Tris05/aishield-scanner";
