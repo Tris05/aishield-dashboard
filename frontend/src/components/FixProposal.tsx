@@ -74,14 +74,14 @@ export default function FixProposal({ proposal, title, conflicts, busy, onDecide
     return (
         <>
             <div className="proposal-head">
-                <div><strong>{title}</strong><div className="muted small">{p.path}{p.line ? `:${p.line}` : ""} · <span className={`proposal-status status-${p.status}`}>{statusText[p.status] || p.status}</span></div></div>
+                <div><strong>{title}</strong><div className="muted small">{p.path}{p.line ? `:${p.line}` : ""} · <span className={`proposal-status status-${p.status}`}>{p.status === "working" && p.validation_message ? "Trying again…" : statusText[p.status] || p.status}</span></div></div>
                 {p.status === "proposed" && <div className="decision-actions">
                     <button className={p.decision === "accepted" ? "decision selected" : "decision"} aria-pressed={p.decision === "accepted"} disabled={busy} onClick={() => onDecide(p.decision === "accepted" ? "pending" : "accepted")}><Check size={14} />Accept</button>
                     <button className={p.decision === "rejected" ? "decision rejected" : "decision"} aria-pressed={p.decision === "rejected"} disabled={busy} onClick={() => onDecide(p.decision === "rejected" ? "pending" : "rejected")}><X size={14} />Reject</button>
                 </div>}
                 {(p.status === "failed" || p.status === "manual") && <button className="decision" disabled={busy} onClick={onRetry}><RotateCcw size={14} />Try again</button>}
             </div>
-            {p.status !== "proposed" && p.status !== "pushed" && p.validation_message && <p className="muted small">{p.validation_message}</p>}
+            {p.status !== "proposed" && p.status !== "pushed" && p.validation_message && <p className="muted small" role={p.status === "working" ? "status" : undefined}>{p.validation_message}</p>}
             {p.explanation && <p className="proposal-text">{p.explanation}</p>}
             {p.patch && <DiffView patch={p.patch} />}
             {p.patch && p.risk && <p className="proposal-text"><strong>Check before accepting:</strong> {p.risk}</p>}

@@ -201,18 +201,27 @@ class _Sources:
             return self._files[path]
 
 
+def _progress(db: Any, proposal: dict, message: str) -> None:
+    """Tell the page why a fix takes longer. This also shows that the work is still going on."""
+    try:
+        db.fix_proposals.update_one({"fix_id": proposal["fix_id"]}, {"$set": {"validation_message": message}})
+        _touch(db, proposal["session_id"])
+    except Exception:  # a missing note must not stop the fix
+        logger.exception("The progress of a fix could not be stored")
+
+
 def _generate(db: Any, proposal: dict, findings: list[dict], sources: _Sources) -> None:
     update: dict[str, Any] = {}
     source = ""
     try:
-        db.fix_proposals.update_one({"fix_id": proposal["fix_id"]}, {"$set": {"status": "working", "validation_message": "Writing a fix."}})
+        db.fix_proposals.update_one({"fix_id": proposal["fix_id"]}, {"$set": {"status": "working", "validation_message": ""}})
         _touch(db, proposal["session_id"])
         source = sources.get(proposal["path"])
         line = proposal["line"]
         if packages.is_package_finding(findings[0]):
             result, line = packages.update_package(findings, source)
         else:
-            result = generate_fix(findings, source)
+            result = generate_fix(findings, source, lambda message: _progress(db, proposal, message))
         update = {"status": result.status, "validation_message": result.message, "explanation": result.explanation, "risk": result.risk, "patch": result.patch,
                   "edits": result.edits, "notes": result.notes, "fix_spec": result.spec, "mask_line": result.mask_line, "attempts": result.attempts,
                   "model": settings.gemini_model if result.attempts else "", "line": line, "source_hash": content_hash(source)}

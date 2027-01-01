@@ -75,7 +75,10 @@ class FlowTests(unittest.TestCase):
         self.db, self.client, self.calls = FakeDB(), TestClient(app), []
         self.reply = lambda instructions, messages: answer(FIXES[json.loads(messages[0][1])["findings"][0]["title"]])
 
-        def call(instructions, messages):
+        self.levels = []
+
+        def call(instructions, messages, level):
+            self.levels.append(level)
             self.calls.append((instructions, [tuple(m) for m in messages]))
             return self.reply(instructions, messages)
 
@@ -240,6 +243,21 @@ class FlowTests(unittest.TestCase):
         refused = self.client.post(f"/api/v1/remediation/sessions/{made['session_id']}/generate", headers=self.headers)
         self.assertEqual(refused.status_code, 422)
 
+    def test_a_rejected_first_answer_gets_more_thinking_and_the_page_is_told(self):
+        good, shown = self.reply, []
+
+        def reply(instructions, messages):
+            state = self.client.get(f"/api/v1/remediation/sessions/{self.session}", headers=self.headers).json()["proposals"][0]
+            shown.append((state["status"], state["validation_message"]))
+            return "not json" if len(self.levels) == 1 else good(instructions, messages[:1])
+
+        self.reply = reply
+        self.assertEqual(self.open(["sql"])["sql"]["status"], "proposed")
+        self.assertEqual(self.levels, ["low", "medium"])
+        self.assertEqual(shown[0], ("working", ""))
+        self.assertEqual(shown[1][0], "working")
+        self.assertIn("Asking Gemini again", shown[1][1])
+
     def test_limit_per_report(self):
         with patch("app.config.settings.max_fixes_per_scan", 1):
             self.assertEqual(len(self.open()), 1)
@@ -331,6 +349,36 @@ class ModelCallTests(unittest.TestCase):
                 self.call(reason)
         with self.assertRaisesRegex(gemini.ed.EditError, "blocked"):
             self.call(candidates=False)
+
+    def test_thinking_level_depends_on_the_try_and_the_model(self):
+        for model, level, expected in (("gemini-3.8-flash", "low", "LOW"), ("gemini-3.8-flash", "medium", "MEDIUM"), ("gemini-3-pro", "low", "LOW"),
+                                       ("gemini-3-pro", "medium", None), ("gemini-2.5-flash", "low", None), ("gemini-flash-latest", "low", None)):
+            with self.subTest(model=model, level=level), patch("app.config.settings.gemini_model", model):
+                config = gemini._thinking(level)
+                self.assertEqual(config and config.thinking_level.value, expected)
+        self.assertEqual(self.call()[1]["config"].thinking_config.thinking_level.value, "LOW")
+
+    def test_temporary_errors_are_repeated_and_shown(self):
+        import httpx
+        from google.genai import errors
+        busy, limit, refused = (errors.APIError(code, {"error": {"message": "x"}}) for code in (503, 429, 403))
+
+        def ask(*results):
+            notes = []
+            with patch.object(gemini, "call_model", side_effect=results) as sent, patch.object(gemini.time, "sleep") as slept:
+                try:
+                    answer = gemini.ask("rules", [], "low", notes.append)
+                except Exception as exc:
+                    answer = exc
+            return answer, notes, sent.call_count, slept.call_count
+
+        answer, notes, sent, slept = ask(busy, httpx.ReadTimeout("slow"), "done")
+        self.assertEqual((answer, sent, slept), ("done", 3, 2))
+        self.assertRegex(notes[0], r"^Gemini is busy\. Trying again in \d+ seconds \(try 2 of 3\)\.$")
+        self.assertIn("did not answer in time", notes[1])
+        self.assertEqual(ask(limit, limit, limit, "never")[0::2], (limit, 3))
+        self.assertEqual(ask(refused, "never"), (refused, [], 1, 0))
+        self.assertEqual(ask(gemini.ed.EditError("cut off"), "never")[1:], ([], 1, 0))
 
     def test_api_errors_become_useful_messages(self):
         self.assertIn("limit", gemini._api_failure(SimpleNamespace(code=429)))

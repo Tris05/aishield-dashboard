@@ -3,13 +3,16 @@ from __future__ import annotations
 
 import json
 import logging
+import random
 import re
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from fastapi import HTTPException
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 from pydantic import BaseModel, Field, ValidationError
 
 from ..config import settings
@@ -145,11 +148,49 @@ def build_request(path: str, findings: list[dict], masked: ed.Masked, ranges: li
     }
 
 
-def call_model(instructions: str, messages: list[tuple[str, str]]) -> str:
+REQUEST_TRIES = 3
+TEMPORARY_CODES = {408, 429, 500, 502, 503, 504}
+
+
+def _thinking(level: str) -> types.ThinkingConfig | None:
+    """Gemini 3 and later accept a thinking level. Other models keep their own default."""
+    model = re.match(r"(?:models/)?gemini-(\d+)", settings.gemini_model)
+    if not model or int(model[1]) < 3 or (level != "low" and "flash" not in settings.gemini_model):
+        return None
+    return types.ThinkingConfig(thinking_level=types.ThinkingLevel(level.upper()))
+
+
+def _temporary(exc: Exception) -> str:
+    """Why a request is worth repeating, or "" when it is not."""
+    if isinstance(exc, errors.APIError):
+        if exc.code not in TEMPORARY_CODES:
+            return ""
+        return "Gemini's usage limit was reached" if exc.code == 429 else "Gemini is busy"
+    names = {c.__name__ for c in type(exc).__mro__}
+    return "Gemini did not answer in time" if "TimeoutException" in names else "Gemini could not be reached" if "ConnectError" in names else ""
+
+
+def ask(instructions: str, messages: list[tuple[str, str]], level: str, progress: Callable[[str], None]) -> str:
+    """Call the model, and repeat a request that failed for a temporary reason. The library would do this without telling anyone."""
+    for number in range(1, REQUEST_TRIES + 1):
+        try:
+            return call_model(instructions, messages, level)
+        except Exception as exc:
+            reason = _temporary(exc)
+            if not reason or number == REQUEST_TRIES:
+                raise
+            wait = min(20.0, 2.0 ** number + random.uniform(0, 1))
+            logger.info("Gemini request repeated | reason=%s | try=%s", reason, number + 1)
+            progress(f"{reason}. Trying again in {round(wait)} seconds (try {number + 1} of {REQUEST_TRIES}).")
+            time.sleep(wait)
+    raise AssertionError("unreachable")
+
+
+def call_model(instructions: str, messages: list[tuple[str, str]], level: str = "low") -> str:
     """One Gemini request. Returns the answer text; raises EditError when the answer is unusable."""
     client = genai.Client(
         api_key=settings.gemini_api_key,
-        http_options=types.HttpOptions(timeout=120_000, retry_options=types.HttpRetryOptions(attempts=3, initial_delay=2.0, max_delay=20.0)),
+        http_options=types.HttpOptions(timeout=120_000, retry_options=types.HttpRetryOptions(attempts=1)),
     )
     response = client.models.generate_content(
         model=settings.gemini_model,
@@ -159,6 +200,7 @@ def call_model(instructions: str, messages: list[tuple[str, str]]) -> str:
             response_mime_type="application/json",
             response_json_schema=ANSWER_SCHEMA,
             max_output_tokens=32_768,
+            thinking_config=_thinking(level),
         ),
     )
     candidate = (response.candidates or [None])[0]
@@ -200,7 +242,7 @@ def _api_failure(exc: Exception) -> str:
     return f"Gemini could not be reached ({type(exc).__name__}). Try again."
 
 
-def generate_fix(findings: list[dict], source: str) -> Proposal:
+def generate_fix(findings: list[dict], source: str, progress: Callable[[str], None] = lambda message: None) -> Proposal:
     """Propose one fix for findings that share a file and line. `source` is the file at the scanned commit."""
     if not settings.gemini_api_key:
         raise HTTPException(503, "Gemini API key is not configured.")
@@ -225,7 +267,8 @@ def generate_fix(findings: list[dict], source: str) -> Proposal:
         result.attempts = attempt
         raw = ""
         try:
-            raw = call_model(instructions, messages)
+            # A quick answer is enough for most fixes. Only one that fails the checks is worth a slower, more careful try.
+            raw = ask(instructions, messages, "low" if attempt == 1 else "medium", progress)
             answer = parse_answer(raw)
             result.explanation = masked.hide(answer.explanation.strip())[:2000]
             result.risk = masked.hide(answer.risk.strip())[:1000]
@@ -250,6 +293,8 @@ def generate_fix(findings: list[dict], source: str) -> Proposal:
         except ed.EditError as exc:
             result.message = masked.hide(str(exc))
             logger.info("Gemini answer refused | path=%s | attempt=%s | reason=%s", path, attempt, result.message[:200])
+            if attempt == 1:
+                progress("The first answer did not pass the safety checks. Asking Gemini again, with more time to think (try 2 of 2).")
             if raw:
                 messages.append(("model", raw[:60_000]))
             messages.append(("user", f"Your answer was not accepted: {result.message}\nReturn a corrected answer as JSON in the same format. If this cannot be fixed safely, use \"no_safe_fix\"."))
