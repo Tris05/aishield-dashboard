@@ -42,6 +42,25 @@ def _git_error(result: subprocess.CompletedProcess, token: str = "") -> str:
     return (message.replace(token, "[REDACTED]") if token else message)[:1500]
 
 
+# What Git and the hosts print, and what it means for the user. Their own text is only logged.
+GIT_REASONS = (
+    (r"protected branch|pre-receive hook declined|GH006|GH013", "The repository's branch rules do not allow this branch. Choose another branch name or change the rules."),
+    (r"not allowed to (push|upload)|write access to repository not granted|permission to \S+ denied|error: 403", "The token may not do this. It needs read and write access to this repository, and its owner must be allowed to push."),
+    (r"authentication failed|access denied|invalid (username|credentials)|could not read (username|password)|error: 401", "The Git host refused the token. Check that it is complete, has not expired, and has read and write access to this repository."),
+    (r"repository .*not found|project you were looking for could not be found|error: 404", "The repository was not found with this token. Check that the token belongs to this project or to one of its members."),
+    (r"could not resolve host|failed to connect|connection (was )?(reset|refused|timed out)|error: 5\d\d|error: 429", "The Git host could not be reached or is busy. Try again in a few minutes."),
+)
+
+
+def _git_reason(message: str, otherwise: str) -> str:
+    return next((text for pattern, text in GIT_REASONS if re.search(pattern, message, re.I)), otherwise)
+
+
+def clone_address(repository_url: str) -> str:
+    """GitLab redirects addresses without .git, and redirects are refused so that the token only goes to the given address."""
+    return repository_url.rstrip("/").removesuffix(".git") + ".git"
+
+
 def sort_key(proposal: dict) -> tuple:
     """Fixes are always combined in this order, for the conflict check and for the push."""
     return (int(proposal.get("line") or 0), str(proposal.get("fix_id")))
@@ -109,14 +128,17 @@ def apply_and_push(repository_url: str, commit_sha: str, source_branch: str, bra
     def git(args: list[str], status: int, problem: str, data: bytes | None = None, timeout: int = 60, cwd: Path | None = None) -> bytes:
         result = run_git([*GIT_SAFETY, *args], cwd or repo, env, data, timeout)
         if result.returncode:
-            logger.error("Remediation Git step failed | step=%s | error=%s", args[0], _git_error(result, token))
+            error = _git_error(result, token)
+            logger.error("Remediation Git step failed | step=%s | error=%s", args[0], error)
+            if args[0] in {"clone", "ls-remote", "push"}:
+                problem = _git_reason(error, problem)
             raise HTTPException(status, problem + " No branch was pushed.")
         return result.stdout
 
     repo = temp / "repo"
     try:
-        git(["clone", "--quiet", "--no-checkout", "--no-tags", "--filter=blob:none", repository_url, "repo"], 502,
-            "Could not clone the repository. Check repository access and token permissions.", timeout=180, cwd=temp)
+        git(["clone", "--quiet", "--no-checkout", "--no-tags", "--filter=blob:none", clone_address(repository_url), "repo"], 502,
+            "Could not clone the repository. The backend log has the details.", timeout=180, cwd=temp)
         if git(["ls-remote", "--heads", "origin", f"refs/heads/{branch_name}"], 502, "Could not list the repository's branches.").strip():
             raise HTTPException(409, f"The branch {branch_name} already exists. Choose another name. No branch was pushed.")
         if run_git(["cat-file", "-e", f"{commit_sha}^{{commit}}"], repo, env).returncode:

@@ -385,5 +385,40 @@ class ModelCallTests(unittest.TestCase):
         self.assertIn("GEMINI_MODEL", gemini._api_failure(SimpleNamespace(code=404)))
 
 
+class GitHostTests(unittest.TestCase):
+    PROPOSAL = {"path": "a.py", "edits": [{"search": "a", "replace": "b"}], "source_hash": "x", "line": 1, "fix_id": "f"}
+
+    def fail_with(self, message, repository="https://gitlab.com/group/sub/app"):
+        calls = []
+
+        def run(args, *_rest, **_more):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 128, b"", message.encode())
+
+        with patch.object(patching, "run_git", run), self.assertLogs(patching.logger, "ERROR"), self.assertRaises(HTTPException) as caught:
+            patching.apply_and_push(repository, "a" * 40, "main", "aishield/fix", [self.PROPOSAL], "secret-token-123")
+        return calls, caught.exception.detail
+
+    def test_clone_address_ends_with_git_so_that_gitlab_does_not_redirect(self):
+        for given in ("https://gitlab.com/group/sub/app", "https://gitlab.com/group/sub/app/", "https://gitlab.com/group/sub/app.git"):
+            calls, _ = self.fail_with("fatal: error", given)
+            self.assertIn("https://gitlab.com/group/sub/app.git", calls[0])
+            self.assertIn("http.followRedirects=false", calls[0])
+
+    def test_the_message_names_the_real_reason(self):
+        for message, expected in {
+            "remote: HTTP Basic: Access denied.\nfatal: Authentication failed for 'https://gitlab.com/group/sub/app.git/'": "refused the token",
+            "remote: Write access to repository not granted.\nfatal: The requested URL returned error: 403": "may not do this",
+            "remote: The project you were looking for could not be found or you don't have permission to view it.": "was not found",
+            "fatal: unable to access: Could not resolve host: gitlab.com": "could not be reached",
+            "fatal: something else secret-token-123": "backend log",
+        }.items():
+            with self.subTest(message=message):
+                detail = self.fail_with(message)[1]
+                self.assertIn(expected, detail)
+                self.assertIn("No branch was pushed.", detail)
+                self.assertNotIn("secret-token-123", detail)
+
+
 if __name__ == "__main__":
     unittest.main()
