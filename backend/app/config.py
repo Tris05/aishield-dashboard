@@ -16,6 +16,11 @@ class Settings:
     mongodb_uri: str = os.getenv("MONGODB_URI", "")
     mongodb_database: str = os.getenv("MONGODB_DATABASE", "aishield")
     ingest_token: str = os.getenv("AISHIELD_INGEST_TOKEN", "")
+    # Address of this API. GitLab writes it into each upload token. Render sets RENDER_EXTERNAL_URL itself.
+    api_url: str = (os.getenv("AISHIELD_API_URL", "").strip() or os.getenv("RENDER_EXTERNAL_URL", "").strip() or "http://localhost:8000").rstrip("/")
+    # Groups, users or projects on gitlab.com that may upload without a shared token. Empty means all.
+    upload_namespaces: tuple[str, ...] = tuple(x.strip().strip("/").lower() for x in os.getenv("GITLAB_UPLOAD_NAMESPACES", "").split(",") if x.strip().strip("/"))
+    max_uploads_per_hour: int = int(os.getenv("MAX_UPLOADS_PER_HOUR", "30"))
     public_base_url: str = os.getenv("PUBLIC_BASE_URL", "http://localhost:3000").rstrip("/")
     cors_origins: tuple[str, ...] = tuple(
         item.strip() for item in os.getenv("BACKEND_CORS_ORIGINS", "http://localhost:3000").split(",") if item.strip()

@@ -3,6 +3,7 @@ import hashlib, hmac, re, secrets
 from urllib.parse import urlparse
 from fastapi import Header, HTTPException
 from .config import settings
+from .services import gitlab_identity
 
 def sha256(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
@@ -10,12 +11,22 @@ def sha256(value: str) -> str:
 def new_token() -> str:
     return secrets.token_urlsafe(36)
 
-def require_ingest_token(authorization: str | None = Header(default=None)) -> None:
-    if not settings.ingest_token:
-        raise HTTPException(503, "Scanner ingestion is not configured on the backend.")
+def require_uploader(authorization: str | None = Header(default=None)) -> gitlab_identity.Identity | None:
+    """Who uploads: a GitLab project, or None for the operator, who knows the shared token."""
     supplied = (authorization or "").removeprefix("Bearer ").strip()
-    if not supplied or not hmac.compare_digest(supplied, settings.ingest_token):
+    if supplied and settings.ingest_token and hmac.compare_digest(supplied.encode(), settings.ingest_token.encode()):
+        return None
+    if supplied.count(".") != 2:
         raise HTTPException(401, "Invalid scanner upload credential.")
+    try:
+        identity = gitlab_identity.verify(supplied)
+    except gitlab_identity.InvalidIdentity as exc:
+        raise HTTPException(401, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(503, "GitLab's signing keys could not be loaded. Try again in a minute.") from exc
+    if not gitlab_identity.may_upload(identity):
+        raise HTTPException(403, "This dashboard accepts reports only from certain GitLab groups.")
+    return identity
 
 def require_viewer_token(x_aishield_viewer_token: str | None = Header(default=None)) -> str:
     if not x_aishield_viewer_token or len(x_aishield_viewer_token) < 32:

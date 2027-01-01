@@ -20,7 +20,8 @@ Health: `http://localhost:8000/api/v1/health`; readiness (checks MongoDB): `http
 ## Required settings
 
 - `MONGODB_URI`: MongoDB Atlas connection string. Add the backend server's outbound IP to Atlas Network Access, or temporarily use `0.0.0.0/0` only for a student demo and replace it before real use. Create a database user with read/write access to the `aishield` database.
-- `AISHIELD_INGEST_TOKEN`: long random string shared with the GitLab scanner project as `AISECURITY_UPLOAD_TOKEN`.
+- `AISHIELD_INGEST_TOKEN`: long random string for the operator's own verification scan, set in the GitLab scanner project as `AISECURITY_UPLOAD_TOKEN`. Scanned projects do not need it.
+- `AISHIELD_API_URL`, `GITLAB_UPLOAD_NAMESPACES`, `MAX_UPLOADS_PER_HOUR`: see [Connect scanner to the dashboard](../README.md#connect-scanner-to-the-dashboard).
 - `PUBLIC_BASE_URL`: deployed Next.js frontend origin.
 - `BACKEND_CORS_ORIGINS`: comma-separated frontend origins.
 - `GEMINI_API_KEY`: set only if you want remediation enabled; never expose it to the browser.
@@ -29,7 +30,7 @@ Health: `http://localhost:8000/api/v1/health`; readiness (checks MongoDB): `http
 
 ## API overview
 
-- `POST /api/v1/scans/upload` — Bearer scanner-ingest token; stores report and issues an unguessable dashboard URL.
+- `POST /api/v1/scans/upload` — Bearer token signed by GitLab for the CI job (`services/gitlab_identity.py`), or the operator's ingest token; stores report and issues an unguessable dashboard URL.
 - `GET /api/v1/public/scans/{access_token}` — public bearer-link access to a report.
 - `POST /api/v1/public/scans/{access_token}/remediation/sessions` — explicit consent and session creation.
 - `POST /api/v1/remediation/sessions/{session_id}/generate` — starts writing fixes in the background and returns at once. Optional body: `finding_ids` to add findings, and `git_token` to read a private repository (not stored).

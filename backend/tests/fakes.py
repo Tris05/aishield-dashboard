@@ -15,7 +15,10 @@ class FakeCollection:
 
     @staticmethod
     def _match(doc, query):
-        return all(doc.get(k) == v for k, v in query.items())
+        return all(doc.get(k) is not None and doc[k] >= v["$gte"] if isinstance(v, dict) else doc.get(k) == v for k, v in query.items())
+
+    def count_documents(self, query):
+        return len(self.find(query))
 
     def find_one(self, query):
         return next(iter(self.find(query)), None)

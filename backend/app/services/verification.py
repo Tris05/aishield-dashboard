@@ -94,10 +94,16 @@ def _link(ci: dict | None) -> str:
     return url if re.fullmatch(r"https://gitlab\.com/[\w./-]+", url) else ""
 
 
-def record_scan(db: Any, scan: dict) -> int:
-    """Called for each uploaded report. Returns how many pushed branches it was compared with."""
+def record_scan(db: Any, scan: dict, trusted: bool = False) -> int:
+    """Called for each uploaded report. Returns how many pushed branches it was compared with.
+
+    `trusted` is the operator's own verification scan, which may report on any repository.
+    """
     done = 0
-    for push in db.fix_pushes.find({"project_id": scan["project_id"], "branch_name": scan["branch"]}):
+    pushes = {p["push_id"]: p for p in db.fix_pushes.find({"project_id": scan["project_id"], "branch_name": scan["branch"]})}
+    if trusted:
+        pushes.update({p["push_id"]: p for p in db.fix_pushes.find({"repository_url": scan["repository_url"], "branch_name": scan["branch"]})})
+    for push in pushes.values():
         source = db.scans.find_one({"scan_id": push["scan_id"]})
         if not source:
             continue

@@ -1,5 +1,5 @@
 from __future__ import annotations
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 import json, logging, re, secrets
 from fastapi import FastAPI, Depends, HTTPException
@@ -7,8 +7,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from .config import settings
 from .database import get_database, ensure_indexes, close_database
 from .schemas import ScanUpload, ConsentRequest, DecisionsRequest, ApplyRequest, GenerateRequest
-from .security import require_ingest_token, require_viewer_token, validate_public_repo_url, sha256, new_token
+from .security import require_uploader, require_viewer_token, validate_public_repo_url, sha256, new_token
 from .services import packages, remediation, verification
+from .services.gitlab_identity import Identity
 from .services.patching import apply_and_push
 from .services.gitlab_trigger import trigger_verification
 
@@ -26,27 +27,33 @@ def ready() -> dict:
     try: get_database().command("ping"); return {"status":"ready","database":"connected"}
     except Exception as exc: raise HTTPException(503,f"Database unavailable ({type(exc).__name__}).") from exc
 
-@app.post("/api/v1/scans/upload",dependencies=[Depends(require_ingest_token)])
-def upload_scan(payload: ScanUpload) -> dict:
+@app.post("/api/v1/scans/upload")
+def upload_scan(payload: ScanUpload, uploader: Identity | None = Depends(require_uploader)) -> dict:
     db=get_database()
     ensure_indexes(db)
     canonical,provider,repo_key=validate_public_repo_url(payload.repository_url)
+    if uploader and canonical.lower()!=uploader.repository_url.lower():
+        # A project may scan another repository, but must not be able to add reports to that repository's own history.
+        repo_key=sha256(f"{canonical.lower()}|scanned-by:{uploader.project_id}")
     if not isinstance(payload.report.get("findings"), list):
         raise HTTPException(422, "report.findings must be a JSON array.")
     encoded=json.dumps(payload.report,ensure_ascii=False,separators=(",",":" )).encode("utf-8")
     if len(encoded)>settings.max_report_bytes: raise HTTPException(413,f"Report exceeds MAX_REPORT_BYTES ({settings.max_report_bytes}).")
-    now=datetime.now(timezone.utc); project=db.projects.find_one({"repo_key":repo_key})
+    now=datetime.now(timezone.utc)
+    if uploader and db.scans.count_documents({"uploader_project_id":uploader.project_id,"created_at":{"$gte":now-timedelta(hours=1)}})>=settings.max_uploads_per_hour:
+        raise HTTPException(403,f"This project already uploaded {settings.max_uploads_per_hour} reports in the last hour. Try again later.")
+    project=db.projects.find_one({"repo_key":repo_key})
     if not project:
         project_id="proj_"+repo_key[:16]
         db.projects.insert_one({"project_id":project_id,"repo_key":repo_key,"repository_url":canonical,"provider":provider,"created_at":now,"latest_scan_id":None})
     else: project_id=project["project_id"]
     scan_id="scan_"+secrets.token_hex(12); viewer_token=new_token(); status=payload.scan_status.lower()
     if status not in {"completed","incomplete","failed","error"}: status="completed"
-    scan={"scan_id":scan_id,"project_id":project_id,"repository_url":canonical,"provider":provider,"branch":payload.branch,"commit_sha":payload.commit_sha,"scan_status":status,"scanner_version":payload.scanner_version,"ci":payload.ci,"report":payload.report,"access_token_hash":sha256(viewer_token),"created_at":now,"updated_at":now}
+    scan={"scan_id":scan_id,"project_id":project_id,"repository_url":canonical,"provider":provider,"branch":payload.branch,"commit_sha":payload.commit_sha,"scan_status":status,"scanner_version":payload.scanner_version,"ci":payload.ci,"uploader_project_id":uploader.project_id if uploader else None,"report":payload.report,"access_token_hash":sha256(viewer_token),"created_at":now,"updated_at":now}
     db.scans.insert_one(scan)
     # Keep the most recently uploaded scan as the current report; all previous scan documents remain stored.
     db.projects.update_one({"project_id":project_id},{"$set":{"latest_scan_id":scan_id,"updated_at":now}})
-    try: compared=verification.record_scan(db,scan)
+    try: compared=verification.record_scan(db,scan,trusted=uploader is None)
     except Exception:  # the report is stored, so a failed comparison must not fail the pipeline
         logging.getLogger(__name__).exception("A scan could not be compared with the pushed fixes"); compared=0
     return {"project_id":project_id,"scan_id":scan_id,"scan_status":status,"compared_fix_branches":compared,"dashboard_url":f"{settings.public_base_url}/s/{viewer_token}","message":"Report stored. Share the dashboard URL only with intended viewers."}
@@ -129,6 +136,6 @@ def apply_fixes(session_id: str, body: ApplyRequest, viewer_token: str=Depends(r
     compare_url=f"{p}/compare/{base}...{head}" if scan["provider"]=="github" else f"{p}/-/compare/{base}...{head}"
     answer={"status":"pushed","branch_name":result["branch_name"],"commit_sha":result["commit_sha"],"changed_files":result["changed_files"],"compare_url":compare_url,"verification":triggered,"message":"Fixes pushed in one commit. Review the branch, run your tests, then create a Pull Request / Merge Request."}
     for item in proposals: db.fix_proposals.update_one({"fix_id":item["fix_id"]},{"$set":{"status":"pushed"}})
-    db.fix_pushes.insert_one({"push_id":"push_"+secrets.token_hex(10),"project_id":scan["project_id"],"scan_id":scan["scan_id"],"session_id":session_id,"branch_name":result["branch_name"],"commit_sha":result["commit_sha"],"changed_files":result["changed_files"],"compare_url":compare_url,"finding_ids":result["finding_ids"],"fix_ids":[x["fix_id"] for x in proposals],"verification":triggered,"recheck":None,"pushed_at":datetime.now(timezone.utc).isoformat()})
+    db.fix_pushes.insert_one({"push_id":"push_"+secrets.token_hex(10),"project_id":scan["project_id"],"repository_url":scan["repository_url"],"scan_id":scan["scan_id"],"session_id":session_id,"branch_name":result["branch_name"],"commit_sha":result["commit_sha"],"changed_files":result["changed_files"],"compare_url":compare_url,"finding_ids":result["finding_ids"],"fix_ids":[x["fix_id"] for x in proposals],"verification":triggered,"recheck":None,"pushed_at":datetime.now(timezone.utc).isoformat()})
     db.remediation_sessions.update_one({"session_id":session_id},{"$set":{"status":"pushed","updated_at":datetime.now(timezone.utc)}})
     return answer

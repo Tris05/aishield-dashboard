@@ -4,7 +4,7 @@ Hosted dashboard and remediation backend for the separate AIShield Scanner. Scan
 
 ## Features
 
-- Receives normalized `report.json` from the scanner via a bearer-authenticated API.
+- Receives normalized `report.json` from the scanner. GitLab projects prove who they are with GitLab's own signed token, so there is no secret to share.
 - Stores project/scan data in MongoDB Atlas; each scan has a unique ID and older scan reports are retained. The project record points to the latest uploaded scan.
 - Issues an unguessable dashboard URL (bearer link; share carefully). No user account is required for this POC.
 - Requires explicit consent before retrieving source files at the scanned commit and sending source excerpts, with detected secrets hidden, to Gemini.
@@ -61,14 +61,17 @@ Set `NEXT_PUBLIC_API_BASE_URL=http://localhost:8000`. Open `http://localhost:300
 
 ## Connect scanner to the dashboard
 
-In the GitLab project that executes the AIShield component, add these CI/CD variables:
+Projects on gitlab.com need no variables and no token. GitLab signs a short-lived token for each scan, and the backend checks the signature and which project it belongs to. The website's `/setup` page lists the steps and every setting.
 
-| GitLab variable | Value | Flags |
-|---|---|---|
-| `AISECURITY_DASHBOARD_URL` | `https://<your-dashboard-api-host>` | Masked; protected where applicable |
-| `AISECURITY_UPLOAD_TOKEN` | Exact same value as backend `AISHIELD_INGEST_TOKEN` | Masked + protected |
+Backend settings:
 
-Include the component with the public repo URL and optional branch. After the scan, the job logs print the dashboard link. The API receives only the JSON report and scan metadata, not the repository archive.
+- `AISHIELD_API_URL`: public HTTPS address of this backend, the same as `dashboard-url` in the scanner. Not needed on Render, which provides it, unless you use your own domain.
+- `GITLAB_UPLOAD_NAMESPACES`: optional list of gitlab.com groups, users or projects that may upload. **Empty allows every project on gitlab.com.**
+- `MAX_UPLOADS_PER_HOUR`: limit for each project, 30 by default.
+
+If your backend address is not the scanner's default, set `dashboard-url` in the pipeline code. `AISHIELD_INGEST_TOKEN` is now only needed for the verification scan below. Whoever has it can upload reports for any repository, so do not share it with projects.
+
+The API receives only the JSON report and scan metadata, not the repository archive.
 
 ## Enable post-remediation verification
 
